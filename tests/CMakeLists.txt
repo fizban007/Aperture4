@@ -3,6 +3,13 @@ add_custom_target(check)
 # add_executable(tests "test.cpp")
 set(test_src
   "test_util_functions.cpp"
+  "test_vec.cpp"
+  "test_stagger.cpp"
+  "test_index.cpp"
+  "test_nonown_ptr.cpp"
+  "test_range.cpp"
+  "test_util_functions_extra.cpp"
+  "test_rng_correctness.cpp"
   "test_buffer.cpp"
   "test_particles.cpp"
   "test_multi_array.cpp"

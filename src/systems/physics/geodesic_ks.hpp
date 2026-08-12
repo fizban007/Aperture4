@@ -19,7 +19,6 @@
 
 #include "core/cuda_control.h"
 #include "core/math.hpp"
-#include "systems/grid_ks.h"
 #include "systems/physics/metric_kerr_schild.hpp"
 #include "utils/util_functions.h"
 #include "utils/vec.hpp"
@@ -32,6 +31,7 @@ template <typename value_t = Scalar>
 HOST_DEVICE vec_t<value_t, 3>
 geodesic_ks_u_rhs(value_t a, const vec_t<value_t, 3>& x,
                   const vec_t<value_t, 3>& u, bool is_photon = false) {
+  using metric = Metric_KS::spatial<value_t>;
   vec_t<value_t, 3> result;
   result[2] = 0.0f;  // u_phi is conserved and does not need update
 
@@ -43,9 +43,9 @@ geodesic_ks_u_rhs(value_t a, const vec_t<value_t, 3>& x,
 
   value_t sth = math::sin(th);
   value_t cth = math::cos(th);
-  value_t alpha = Metric_KS::alpha(a, r, sth, cth);
-  value_t u0 = Metric_KS::u0(a, r, sth, cth, u, is_photon);
-  value_t rho2 = Metric_KS::rho2(a, r, sth, cth);
+  value_t alpha = metric::alpha(a, r, sth, cth);
+  value_t u0 = metric::u0(a, r, sth, cth, u, is_photon);
+  value_t rho2 = metric::rho2(a, r, sth, cth);
 
   // first term -\alpha u^0 \partial_i \alpha
   value_t factor = math::sqrt(cube(1.0f + 2.0f * r / rho2)) * square(rho2);
@@ -82,6 +82,7 @@ template <typename value_t = Scalar>
 HOST_DEVICE vec_t<value_t, 3>
 geodesic_ks_x_rhs(value_t a, const vec_t<value_t, 3>& x,
                   const vec_t<value_t, 3>& u, bool is_photon = false) {
+  using metric = Metric_KS::spatial<value_t>;
   vec_t<value_t, 3> result;
 
   value_t r = x[0];
@@ -92,11 +93,11 @@ geodesic_ks_x_rhs(value_t a, const vec_t<value_t, 3>& x,
 
   value_t sth = math::sin(th);
   value_t cth = math::cos(th);
-  value_t u0 = Metric_KS::u0(a, r, sth, cth, u, is_photon);
-  value_t rho2 = Metric_KS::rho2(a, r, sth, cth);
+  value_t u0 = metric::u0(a, r, sth, cth, u, is_photon);
+  value_t rho2 = metric::rho2(a, r, sth, cth);
 
-  result[0] = (Metric_KS::gu11(a, r, sth, cth) * u[0] + a * u[2] / rho2) / u0 -
-              Metric_KS::beta1(a, r, sth, cth);
+  result[0] = (metric::gu11(a, r, sth, cth) * u[0] + a * u[2] / rho2) / u0 -
+              metric::beta1(a, r, sth, cth);
   result[1] = u[1] / rho2 / u0;
   result[2] = (u[2] / square(sth) + a * u[0]) / rho2 / u0;
 

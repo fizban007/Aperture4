@@ -27,6 +27,94 @@ namespace Aperture {
 
 namespace Metric_KS {
 
+// Lapse, shift and spatial metric used by the particle Hamiltonian and Boris
+// kicks. The caller selects the arithmetic type once for the entire metric.
+// Existing Scalar entry points below preserve the field and diagnostic APIs.
+template <typename T>
+struct spatial {
+  HD_INLINE static T rho2(T a, T r, T sth, T cth) {
+    return r * r + a * a * cth * cth;
+  }
+
+  HD_INLINE static T Z(T a, T r, T sth, T cth) {
+    return T(2) * r / rho2(a, r, sth, cth);
+  }
+
+  HD_INLINE static T Sigma(T a, T r, T sth, T cth) {
+    T r2a2 = r * r + a * a;
+    return square(r2a2) - square(a * sth) * (r2a2 - T(2) * r);
+  }
+
+  HD_INLINE static T alpha(T a, T r, T sth, T cth) {
+    return T(1) / math::sqrt(T(1) + Z(a, r, sth, cth));
+  }
+
+  HD_INLINE static T beta1(T a, T r, T sth, T cth) {
+    return T(2) * r / (r * (T(2) + r) + square(a * cth));
+  }
+
+  HD_INLINE static T g_11(T a, T r, T sth, T cth) {
+    return T(1) + Z(a, r, sth, cth);
+  }
+
+  HD_INLINE static T g_22(T a, T r, T sth, T cth) {
+    return rho2(a, r, sth, cth);
+  }
+
+  HD_INLINE static T g_33(T a, T r, T sth, T cth) {
+    return Sigma(a, r, sth, cth) * sth * sth / rho2(a, r, sth, cth);
+  }
+
+  HD_INLINE static T g_13(T a, T r, T sth, T cth) {
+    return -a * sth * sth * (T(1) + Z(a, r, sth, cth));
+  }
+
+  HD_INLINE static T sqrt_gamma(T a, T r, T sth, T cth) {
+    return rho2(a, r, sth, cth) * sth * math::sqrt(T(1) + Z(a, r, sth, cth));
+  }
+
+  HD_INLINE static T gu11(T a, T r, T sth, T cth) {
+    T rho = rho2(a, r, sth, cth);
+    return (a * a + r * r) / rho - T(2) * r / (rho + T(2) * r);
+  }
+
+  HD_INLINE static T gu13(T a, T r, T sth, T cth) {
+    return a / rho2(a, r, sth, cth);
+  }
+
+  HD_INLINE static T gu22(T a, T r, T sth, T cth) {
+    return T(1) / rho2(a, r, sth, cth);
+  }
+
+  HD_INLINE static T gu33(T a, T r, T sth, T cth) {
+    return T(1) / rho2(a, r, sth, cth) / square(sth);
+  }
+
+  HD_INLINE static T dot_product_l(const vec_t<T, 3>& v1, const vec_t<T, 3>& v2,
+                                   T a, T r, T sth, T cth) {
+    T rho = rho2(a, r, sth, cth);
+    return gu11(a, r, sth, cth) * v1[0] * v2[0] +
+           (v1[1] * v2[1] + v1[2] * v2[2] / square(sth) +
+            (v1[0] * v2[2] + v1[2] * v2[0]) * a) /
+               rho;
+  }
+
+  HD_INLINE static T u0(T a, T r, T sth, T cth, const vec_t<T, 3>& u,
+                        bool is_photon = false) {
+    T ep = (is_photon ? T(0) : T(1));
+    return math::sqrt(dot_product_l(u, u, a, r, sth, cth) + ep) /
+           alpha(a, r, sth, cth);
+  }
+
+  HD_INLINE static T u_0(T a, T r, T sth, T cth, const vec_t<T, 3>& u,
+                         bool is_photon = false) {
+    T ep = (is_photon ? T(0) : T(1));
+    return u[0] * beta1(a, r, sth, cth) -
+           alpha(a, r, sth, cth) *
+               math::sqrt(dot_product_l(u, u, a, r, sth, cth) + ep);
+  }
+};
+
 HD_INLINE Scalar
 rho2(Scalar a, Scalar r, Scalar th) {
   Scalar cth = math::cos(th);
@@ -35,7 +123,7 @@ rho2(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 rho2(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return r * r + a * a * cth * cth;
+  return spatial<Scalar>::rho2(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
@@ -45,7 +133,7 @@ Z(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 Z(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return 2.0f * r / rho2(a, r, sth, cth);
+  return spatial<Scalar>::Z(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
@@ -62,8 +150,7 @@ Sigma(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 Sigma(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  Scalar r2a2 = r * r + a * a;
-  return square(r2a2) - square(a * sth) * (r2a2 - 2.0f * r);
+  return spatial<Scalar>::Sigma(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
@@ -73,7 +160,7 @@ alpha(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 alpha(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return 1.0f / math::sqrt(1.0f + Z(a, r, sth, cth));
+  return spatial<Scalar>::alpha(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
@@ -83,7 +170,7 @@ beta1(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 beta1(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return 2.0f * r / (r * (2.0f + r) + square(a * cth));
+  return spatial<Scalar>::beta1(a, r, sth, cth);
 }
 
 // The lower-index metric components.
@@ -94,7 +181,7 @@ g_11(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 g_11(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return 1.0f + Z(a, r, sth, cth);
+  return spatial<Scalar>::g_11(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
@@ -104,7 +191,7 @@ g_22(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 g_22(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return rho2(a, r, sth, cth);
+  return spatial<Scalar>::g_22(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
@@ -115,7 +202,7 @@ g_33(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 g_33(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return Sigma(a, r, sth, cth) * sth * sth / rho2(a, r, sth, cth);
+  return spatial<Scalar>::g_33(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
@@ -126,7 +213,7 @@ g_13(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 g_13(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return -a * sth * sth * (1.0f + Z(a, r, sth, cth));
+  return spatial<Scalar>::g_13(a, r, sth, cth);
 }
 
 // Lower-index beta components
@@ -243,7 +330,7 @@ sqrt_gamma(Scalar a, Scalar r, Scalar th) {
 
 HD_INLINE Scalar
 sqrt_gamma(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return rho2(a, r, sth, cth) * sth * math::sqrt(1.0f + Z(a, r, sth, cth));
+  return spatial<Scalar>::sqrt_gamma(a, r, sth, cth);
 }
 
 // sqrt_gamma_tild = sqrt_gamma / sin(theta)
@@ -294,23 +381,22 @@ gu01(Scalar a, Scalar r, Scalar sth, Scalar cth) {
 
 HD_INLINE Scalar
 gu11(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  Scalar rho = rho2(a, r, sth, cth);
-  return (a * a + r * r) / rho - 2.0f * r / (rho + 2.0f * r);
+  return spatial<Scalar>::gu11(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
 gu13(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return a / rho2(a, r, sth, cth);
+  return spatial<Scalar>::gu13(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
 gu22(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return 1.0f / rho2(a, r, sth, cth);
+  return spatial<Scalar>::gu22(a, r, sth, cth);
 }
 
 HD_INLINE Scalar
 gu33(Scalar a, Scalar r, Scalar sth, Scalar cth) {
-  return 1.0f / rho2(a, r, sth, cth) / square(sth);
+  return spatial<Scalar>::gu33(a, r, sth, cth);
 }
 
 // Dot product between two upper-index vectors
@@ -327,20 +413,14 @@ dot_product_u(const vec_t<Scalar, 3>& v1, const vec_t<Scalar, 3>& v2, Scalar a,
 HD_INLINE Scalar
 dot_product_l(const vec_t<Scalar, 3>& v1, const vec_t<Scalar, 3>& v2, Scalar a,
               Scalar r, Scalar sth, Scalar cth) {
-  Scalar rho = rho2(a, r, sth, cth);
-  return gu11(a, r, sth, cth) * v1[0] * v2[0] +
-         (v1[1] * v2[1] + v1[2] * v2[2] / square(sth) +
-          (v1[0] * v2[2] + v1[2] * v2[0]) * a) /
-             rho;
+  return spatial<Scalar>::dot_product_l(v1, v2, a, r, sth, cth);
 }
 
 // function to compute u^0 from lower index components
 HD_INLINE Scalar
 u0(Scalar a, Scalar r, Scalar sth, Scalar cth, const vec_t<Scalar, 3>& u,
    bool is_photon = false) {
-  Scalar ep = (is_photon ? 0.0f : 1.0f);
-  return math::sqrt(dot_product_l(u, u, a, r, sth, cth) + ep) /
-         alpha(a, r, sth, cth);
+  return spatial<Scalar>::u0(a, r, sth, cth, u, is_photon);
 }
 
 // function to compute u^0 from lower index components
@@ -356,10 +436,7 @@ u0(Scalar a, Scalar r, Scalar th, const vec_t<Scalar, 3>& u,
 HD_INLINE Scalar
 u_0(Scalar a, Scalar r, Scalar sth, Scalar cth, const vec_t<Scalar, 3>& u,
     bool is_photon = false) {
-  Scalar ep = (is_photon ? 0.0f : 1.0f);
-  return u[0] * beta1(a, r, sth, cth) -
-         alpha(a, r, sth, cth) *
-             math::sqrt(dot_product_l(u, u, a, r, sth, cth) + ep);
+  return spatial<Scalar>::u_0(a, r, sth, cth, u, is_photon);
 }
 
 // Compute u_0 from lower index u_i

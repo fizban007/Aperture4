@@ -39,6 +39,10 @@ gather_tracked_ptc<Conf, ExecPolicy>::init() {
     return;
   }
 
+  // update() reads ExecPolicy::grid() for positions; don't rely on a field
+  // solver or ptc_updater having set it.
+  ExecPolicy<Conf>::set_grid(m_grid);
+
   m_tracked_map.set_memtype(ExecPolicy<Conf>::data_mem_type());
   m_tracked_map.resize(m_max_tracked);
   m_tracked_num.set_memtype(ExecPolicy<Conf>::data_mem_type());

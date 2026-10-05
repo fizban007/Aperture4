@@ -18,7 +18,7 @@
 #include "data/momentum_space.hpp"
 #include "framework/config.h"
 #include "framework/environment.h"
-#include "systems/data_exporter.h"
+#include "systems/data_exporter_impl.hpp"
 #include "systems/domain_comm.h"
 #include "systems/policies/exec_policy_host.hpp"
 
@@ -36,6 +36,7 @@ main(int argc, char* argv[]) {
   env.params().add("size", std::vector<double>({1.0, 2.0, 3.0}));
   env.params().add("lower", std::vector<double>({0.0, 0.0, 0.0}));
   env.params().add<int64_t>("downsample", 2);
+  env.params().add("dt", 0.001);
 
   env.init();
 

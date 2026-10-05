@@ -163,7 +163,11 @@ target_link_libraries(test_exporter_mpi
   $<TARGET_NAME_IF_EXISTS:Aperture_dev>
   )
 
-add_executable(test_mpi2d "test_mpi2d_gpu.cpp")
+if(use_cuda OR use_hip)
+  add_executable(test_mpi2d "test_mpi2d_gpu.cpp")
+else()
+  add_executable(test_mpi2d "test_mpi2d.cpp")
+endif()
 # target_link_libraries(test_mpi2d Aperture Aperture_dev)
 target_link_libraries(test_mpi2d
   PUBLIC

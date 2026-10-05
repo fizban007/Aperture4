@@ -1,4 +1,3 @@
-add_custom_target(check)
 
 # add_executable(tests "test.cpp")
 set(test_src
@@ -71,20 +70,6 @@ endif()
     Aperture
     $<TARGET_NAME_IF_EXISTS:Aperture_dev>
     Catch2::Catch2WithMain)
-endif()
-
-add_custom_target(
-  run_tests
-  COMMAND "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/tests"
-  DEPENDS tests
-  WORKING_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
-add_dependencies(check run_tests)
-if(use_cuda OR use_hip)
-  add_dependencies(run_tests tests_dev)
-  add_custom_command(
-    TARGET run_tests POST_BUILD
-    COMMAND "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/tests_dev"
-    WORKING_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 endif()
 
 if (use_hip AND on_frontier)
@@ -198,3 +183,66 @@ add_aperture_executable(test_inverse_compton "test_inverse_compton.cpp")
 if (use_cuda OR use_hip)
 add_aperture_executable(test_ic_gpu "test_inverse_compton.hip.cpp")
 endif()
+
+set(_aperture_default_mpi_preflags "")
+if(MPIEXEC_EXECUTABLE)
+  execute_process(COMMAND "${MPIEXEC_EXECUTABLE}" --version
+                  OUTPUT_VARIABLE _mpiexec_version ERROR_QUIET)
+  if(_mpiexec_version MATCHES "Open MPI|OpenRTE")
+    set(_aperture_default_mpi_preflags "--oversubscribe")
+  endif()
+endif()
+set(APERTURE_TEST_MPIEXEC_PREFLAGS "${_aperture_default_mpi_preflags}"
+    CACHE STRING "Extra launcher flags for the multirank ctest entries")
+separate_arguments(_aperture_mpi_preflags UNIX_COMMAND
+                   "${APERTURE_TEST_MPIEXEC_PREFLAGS} ${MPIEXEC_PREFLAGS}")
+
+set(ctest_work_dir "${CMAKE_CURRENT_BINARY_DIR}/ctest")
+
+# `make check` = build the binaries the unit tests need, then run them via
+# ctest.  aperture_add_test adds each unit test's TARGET as a dependency, so
+# registering a unit test is all it takes to put it in `make check`.
+add_custom_target(check
+  COMMAND "${CMAKE_CTEST_COMMAND}" -L "^unit$" --output-on-failure
+          --no-tests=error
+  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+  USES_TERMINAL VERBATIM)
+
+# aperture_add_test(<name> TARGET <target> LABEL <label> TIMEOUT <s>
+#                   [COMMAND <cmd>...])
+# Runs in its own scratch directory (with a Data/ subdirectory).  COMMAND
+# defaults to the target's binary.
+function(aperture_add_test name)
+  cmake_parse_arguments(T "" "TARGET;LABEL;TIMEOUT" "COMMAND" ${ARGN})
+  if(NOT T_COMMAND)
+    set(T_COMMAND $<TARGET_FILE:${T_TARGET}>)
+  endif()
+  file(MAKE_DIRECTORY "${ctest_work_dir}/${name}/Data")
+  add_test(NAME ${name} COMMAND ${T_COMMAND}
+           WORKING_DIRECTORY "${ctest_work_dir}/${name}")
+  set_tests_properties(${name} PROPERTIES LABELS "${T_LABEL}"
+                       TIMEOUT "${T_TIMEOUT}")
+  if(T_LABEL STREQUAL "unit")
+    add_dependencies(check ${T_TARGET})
+  endif()
+endfunction()
+
+function(aperture_add_mpi_test name nranks target)
+  aperture_add_test(${name} TARGET ${target} LABEL mpi TIMEOUT 300
+    COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} ${nranks}
+            ${_aperture_mpi_preflags} $<TARGET_FILE:${target}>
+            ${MPIEXEC_POSTFLAGS} ${ARGN})
+endfunction()
+
+aperture_add_test(unit_tests TARGET tests LABEL unit TIMEOUT 1800)
+configure_file("${PROJECT_SOURCE_DIR}/bin/test_parsing.toml"
+               "${ctest_work_dir}/unit_tests/test_parsing.toml" COPYONLY)
+if(use_cuda OR use_hip)
+  aperture_add_test(unit_tests_dev TARGET tests_dev LABEL unit TIMEOUT 1800)
+endif()
+aperture_add_test(exporter_snapshot TARGET test_exporter_snapshot LABEL unit TIMEOUT 300)
+if(MPIEXEC_EXECUTABLE)
+  aperture_add_mpi_test(exporter_snapshot_mpi8 8 test_exporter_snapshot)
+endif()
+
+add_custom_target(run_tests DEPENDS check)

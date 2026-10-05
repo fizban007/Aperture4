@@ -441,18 +441,22 @@ data_exporter<Conf, ExecPolicy>::write_snapshot(const std::string& filename,
 
   snapfile.close();
 
-  // Copy the current data.xmf file to a snapshot one
+  // Copy the current data.xmf file to a snapshot one.  There is none yet
+  // if no field output has been written (a snapshot before the first
+  // output step); copy_file would throw after the snapshot itself is good.
   std::string xmf_file = m_output_dir + "data.xmf";
   std::string xmf_snapshot_file = m_output_dir + "snapshot" + std::to_string(m_current_snapshot) + ".xmf";
-  Logger::print_detail("Copying xmf file from {} to {}", xmf_file,
-                       xmf_snapshot_file);
+  if (fs::exists(xmf_file)) {
+    Logger::print_detail("Copying xmf file from {} to {}", xmf_file,
+                         xmf_snapshot_file);
 #ifndef USE_BOOST_FILESYSTEM
-  fs::copy_file(xmf_file, xmf_snapshot_file,
-                fs::copy_options::overwrite_existing);
+    fs::copy_file(xmf_file, xmf_snapshot_file,
+                  fs::copy_options::overwrite_existing);
 #else
-  fs::copy_file(xmf_file, xmf_snapshot_file,
-                fs::copy_option::overwrite_if_exists);
+    fs::copy_file(xmf_file, xmf_snapshot_file,
+                  fs::copy_option::overwrite_if_exists);
 #endif
+  }
 
   Logger::print_info("Finished writing snapshot at time {}, step {}",
                      time, step);
@@ -583,18 +587,21 @@ data_exporter<Conf, ExecPolicy>::load_snapshot(const std::string& filename,
   // read field output interval to sort out the xmf file
   auto fld_interval = snapfile.read_scalar<int>("output_fld_interval");
 
-  // Copy snapshot.xmf back to data.xmf
+  // Copy snapshot.xmf back to data.xmf (absent if the snapshot predates
+  // the first field output).
   std::string xmf_file = m_output_dir + "data.xmf";
   std::string xmf_snapshot_file = m_output_dir + xmf_filename;
-  Logger::print_detail("Copying xmf file from {} to {}", xmf_snapshot_file,
-                       xmf_file);
+  if (fs::exists(xmf_snapshot_file)) {
+    Logger::print_detail("Copying xmf file from {} to {}", xmf_snapshot_file,
+                         xmf_file);
 #ifndef USE_BOOST_FILESYSTEM
-  fs::copy_file(xmf_snapshot_file, xmf_file,
-                fs::copy_options::overwrite_existing);
+    fs::copy_file(xmf_snapshot_file, xmf_file,
+                  fs::copy_options::overwrite_existing);
 #else
-  fs::copy_file(xmf_snapshot_file, xmf_file,
-                fs::copy_option::overwrite_if_exists);
+    fs::copy_file(xmf_snapshot_file, xmf_file,
+                  fs::copy_option::overwrite_if_exists);
 #endif
+  }
 
   snapfile.close();
 }

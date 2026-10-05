@@ -239,12 +239,14 @@ domain_comm<Conf, ExecPolicy>::setup_domain() {
     // Logger::print_detail_all("is_periodic[{}] = {}", i, periodic[i]);
   }
 
-  // Create a cartesian MPI group for communication
+  // Create a cartesian MPI group for communication.  reorder = false keeps
+  // cart rank == world rank: the data exporter places field blocks by cart
+  // coordinate but particle / rng-state blocks by world rank, so a mapping
+  // that changed between a run and its restart would reload particles into
+  // another rank's domain.
   MPI_Cart_create(m_world, Conf::dim, m_domain_info.mpi_dims,
-                  m_domain_info.is_periodic, true, &m_cart);
+                  m_domain_info.is_periodic, false, &m_cart);
 
-  // Get the rank in the cart communicator (may differ from world rank
-  // due to reorder=true)
   MPI_Comm_rank(m_cart, &m_cart_rank);
 
   // Obtain the mpi coordinate of the current rank

@@ -45,16 +45,16 @@ namespace Aperture {
 
 template <typename Conf>
 void kink_pressure_supported(vector_field<Conf> &B, particle_data_t &ptc,
-                             rng_states_t<exec_tags::device> &states);
+                             rng_states_t<exec_tags::dynamic> &states);
 
 template <typename Conf>
-void kink_force_free(vector_field<Conf> &B, particle_data_t &ptc,
-                              rng_states_t<exec_tags::device> &states);
+void kink_force_free(vector_field<Conf> &Bbg, vector_field<Conf> &B, particle_data_t &ptc,
+                              rng_states_t<exec_tags::dynamic> &states);
 
 template <typename Conf>
 void kink_pressure_supported_moving(vector_field<Conf> &B, vector_field<Conf> &E,
                                    double beta_z, particle_data_t &ptc,
-                                   rng_states_t<exec_tags::device> &states);
+                                   rng_states_t<exec_tags::dynamic> &states);
 
 template class ptc_updater<Config<3>, exec_policy_dynamic,
                            coord_policy_cartesian_sync_cooling>;
@@ -94,7 +94,7 @@ main(int argc, char *argv[]) {
 
   vector_field<Conf> *B, *E;
   particle_data_t *ptc;
-  rng_states_t<exec_tags::device> *states;
+  rng_states_t<exec_tags::dynamic> *states;
   env.get_data("Bdelta", &B);
   env.get_data("Edelta", &E);
   //env.get_data("Edelta", &Edelta);

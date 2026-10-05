@@ -1375,7 +1375,9 @@ data_exporter<Conf, ExecPolicy>::read(rng_states_t<exec_tag>& data,
     datafile.read_array(reinterpret_cast<uint64_t*>(data.states().host_ptr()),
                         data.size() * 4, name);
   }
-  data.copy_to_host();
+  // The states were read into host memory; push them to the device, where
+  // the generators actually run.
+  data.copy_to_device();
 }
 
 template <typename Conf, template <class> class ExecPolicy>

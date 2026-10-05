@@ -92,6 +92,14 @@ TEST_CASE("Writing and reading snapshot", "[snapshot]") {
 
   Logger::print_info_all("Before writing snapshot");
   exporter->write_snapshot("Data/snapshot_mpi.h5", 0, 0.0);
+  // Advance a rank-local stream on both mirrors after the checkpoint. A
+  // device readback after restart must recover the original stream as well.
+  auto& streams = states->states();
+  const auto last = states->size() - 1;
+  streams.copy_to_host(last, 1);
+  auto saved_stream = streams[last];
+  streams[last].next();
+  streams.copy_to_device(last, 1);
   tracker->update(0.0, 0);
   Logger::print_info_all("Before writing output");
   // exporter->update(0.0, 0);
@@ -105,6 +113,9 @@ TEST_CASE("Writing and reading snapshot", "[snapshot]") {
   uint32_t step = 1;
   double time = 1.0;
   exporter->load_snapshot("Data/snapshot_mpi.h5", step, time);
+  streams.copy_to_host(last, 1);
+  for (int word = 0; word < 4; ++word)
+    CHECK(streams[last].s[word] == saved_stream.s[word]);
 
   Logger::print_info_all("number is {}", ptc->number());
   CHECK(step == 0);

@@ -128,6 +128,14 @@ class ptc_injector<Conf, exec_policy_host> {
                   ptc.p2[offset_p] = p[1];
                   ptc.p3[offset_p] = p[2];
                   ptc.E[offset_p] = math::sqrt(1.0f + p.dot(p));
+                  // Fresh slots hold stale or uninitialised data: clear the
+                  // per-particle accumulators (aux1 is mu under GCA).
+                  ptc.aux1[offset_e] = ptc.aux1[offset_p] = 0.0;
+#ifdef PARA_PERP
+                  ptc.work_para[offset_e] = ptc.work_para[offset_p] = 0.0;
+                  ptc.work_perp[offset_e] = ptc.work_perp[offset_p] = 0.0;
+                  ptc.work_curv[offset_e] = ptc.work_curv[offset_p] = 0.0;
+#endif
 
                   ptc.weight[offset_e] = f_weight(x_global, PtcType::electron);
                   ptc.weight[offset_p] = f_weight(x_global, pos_type);

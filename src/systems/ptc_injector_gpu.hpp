@@ -169,6 +169,8 @@ class ptc_injector<Conf, exec_policy_gpu> {
                 ptc.p3[offset_p] = p[2];
                 ptc.E[offset_p] = math::sqrt(1.0f + p.dot(p));
 
+                // aux1 is mu under GCA; a fresh slot must not inherit it.
+                ptc.aux1[offset_e] = ptc.aux1[offset_p] = 0.0;
 #ifdef PARA_PERP
                 ptc.work_para[offset_e] = ptc.work_para[offset_p] = 0.0;
                 ptc.work_perp[offset_e] = ptc.work_perp[offset_p] = 0.0;

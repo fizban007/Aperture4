@@ -307,6 +307,11 @@ field_solver<Conf, ExecPolicy,
   auto type = ExecPolicy<Conf>::data_mem_type();
 
   field_solver_base<Conf>::register_data_components_impl(type);
+
+  // compute_EB_sqr() is a no-op for this solver, so E_sqr / B_sqr would be
+  // written as all-zero fields.  Keep them out of the output instead.
+  this->E_sqr->skip_output(true);
+  this->B_sqr->skip_output(true);
 }
 
 template <typename Conf, template <class> class ExecPolicy>

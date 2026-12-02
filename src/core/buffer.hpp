@@ -43,6 +43,9 @@ template <typename T>
 void ptr_assign(exec_tags::device, T* array, size_t start, size_t end, const T& value);
 
 template <typename T>
+void ptr_assign_async(T* array, size_t count, const T& value, gpuStream_t stream);
+
+template <typename T>
 void ptr_copy(exec_tags::host, T* src, T* dst, size_t num, size_t src_pos, size_t dst_pos);
 
 template <typename T>
@@ -176,6 +179,29 @@ class buffer {
 #ifdef GPU_ENABLED
     if (m_dev_allocated) ptr_assign(exec_tags::device{}, m_data_d, start, end, value);
 #endif
+  }
+
+  // Enqueue only. The caller orders MPI, managed-memory reads and other streams.
+#ifdef GPU_ENABLED
+  void assign_dev_async(size_t start, size_t end, const T& value, gpuStream_t stream) {
+    end = std::min(end, m_size);
+    if (m_dev_allocated && start < end)
+      ptr_assign_async(m_data_d + start, end - start, value, stream);
+  }
+#endif
+
+  // Whole-buffer copy for a subsequent consumer on the same execution stream.
+  void copy_from_on_stream(const self_type& src, gpuStream_t stream = 0) {
+#ifdef GPU_ENABLED
+    if (m_dev_allocated && src.m_dev_allocated) {
+      auto count = std::min(m_size, src.m_size);
+      if (count && m_data_d != src.m_data_d)
+        GpuSafeCall(gpuMemcpyAsync(m_data_d, src.m_data_d, count * sizeof(T),
+                                   gpuMemcpyDeviceToDevice, stream));
+      return;
+    }
+#endif
+    copy_from(src);
   }
 
   /// Assign a single value to part of the buffer, host version

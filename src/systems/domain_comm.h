@@ -147,10 +147,7 @@ class domain_comm : public system_t {
   // guard cells are still filled correctly.
   void send_array_guard_cells_both_dirs(typename Conf::multi_array_t& array,
                                         const typename Conf::grid_t& grid,
-                                        int dim) const;
-  void send_add_array_guard_cells_both_dirs(
-      typename Conf::multi_array_t& array, const typename Conf::grid_t& grid,
-      int dim) const;
+                                        int dim, bool add = false) const;
   void send_vector_field_guard_cells_both_dirs(vector_field<Conf>& field,
                                                int dim) const;
   void send_add_vector_field_guard_cells_both_dirs(vector_field<Conf>& field,

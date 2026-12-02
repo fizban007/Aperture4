@@ -121,7 +121,7 @@ resample(exec_tags::device, const multi_array<T, Rank>& from,
   if (stream != nullptr) p.set_stream(*stream);
   kernel_launch(p, resample_kernel, from.dev_ndptr_const(), to.dev_ndptr(),
                 offset_src, offset_dst, st_src, st_dst);
-  GpuSafeCall(gpuDeviceSynchronize());
+  GpuSafeCall(gpuStreamSynchronize(p.get_stream()));
 }
 
 template <typename T, int Rank>

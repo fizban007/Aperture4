@@ -17,6 +17,7 @@
 
 #include "catch2/catch_all.hpp"
 #include <catch2/catch_approx.hpp>
+#include <cmath>
 #include "core/buffer.hpp"
 #include "utils/range.hpp"
 
@@ -164,3 +165,20 @@ TEST_CASE("Assign and copy buffer", "[buffer]") {
   }
 #endif
 }
+
+
+#ifdef GPU_ENABLED
+TEST_CASE("Ordered device fills and copies preserve representations and ranges", "[buffer][gr2d]") {
+  buffer<float> a(8, MemType::host_device), b(8, MemType::host_device);
+  a.assign_dev_async(0, 8, 0.f, 0);
+  a.assign_dev_async(2, 5, -0.f, 0);
+  a.assign_dev_async(5, 99, 3.25f, 0);
+  a.assign_dev_async(9, 2, -1.f, 0);
+  b.copy_from_on_stream(a);
+  b.copy_to_host();
+  for (size_t i = 0; i < 8; ++i) {
+    CHECK(b[i] == (i < 5 ? 0.f : 3.25f));
+    CHECK(bool(std::signbit(b[i])) == (i >= 2 && i < 5));
+  }
+}
+#endif

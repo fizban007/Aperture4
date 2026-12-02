@@ -57,6 +57,9 @@ class radiative_transfer : public system_t {
   const grid_t<Conf>& m_grid;
   const domain_comm<Conf, ExecPolicy>* m_comm = nullptr;
 
+  // The host consumes this count before either producer reuses it.
+  buffer<unsigned long long> m_created{1, ExecPolicy<Conf>::data_mem_type()};
+
   // associated data components
   nonown_ptr<photon_data_t> ph;
   nonown_ptr<scalar_field<Conf>> rho_ph;

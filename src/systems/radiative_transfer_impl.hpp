@@ -147,7 +147,7 @@ radiative_transfer<Conf, ExecPolicy, CoordPolicy,
 
   // Define a variable to hold the moving position in the photon array where we
   // insert new photons
-  buffer<unsigned long long int> pos(1);
+  auto& pos = m_created;
   pos[0] = 0;
   pos.copy_to_device();
 
@@ -195,9 +195,7 @@ radiative_transfer<Conf, ExecPolicy, CoordPolicy,
         // ptc, ph, ph_pos, ph_id, ph_produced, rad_policy);
       },
       ptc, ph, pos, ph->ptc_id(), photon_produced, rng_states, *m_rad_policy);
-  ExecPolicy<Conf>::sync();
-
-  pos.copy_to_host();
+  pos.copy_to_host();  // Blocking readback on the producer stream (host policy is synchronous).
   ph->add_num(pos[0]);
 
   Logger::print_info("{} photons are produced!", pos[0]);
@@ -221,7 +219,7 @@ radiative_transfer<Conf, ExecPolicy, CoordPolicy,
 
   // Define a variable to hold the moving position in the photon array where we
   // insert new photons. Using a 1-slot buffer for easy memory management
-  buffer<unsigned long long int> pos(1);
+  auto& pos = m_created;
   pos[0] = 0;
   pos.copy_to_device();
   // Loop over the photons array to test pair production and create the pairs in
@@ -268,9 +266,7 @@ radiative_transfer<Conf, ExecPolicy, CoordPolicy,
         // ph, ptc, ptc_pos, ptc_id, pair_produced, rad_policy);
       },
       ph, ptc, pos, ptc->ptc_id(), pair_produced, rng_states, *m_rad_policy);
-  ExecPolicy<Conf>::sync();
-
-  pos.copy_to_host();
+  pos.copy_to_host();  // Blocking readback on the producer stream (host policy is synchronous).
   ptc->add_num(pos[0]);
 
   Logger::print_info("{} particles are created!", pos[0]);

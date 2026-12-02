@@ -96,7 +96,7 @@ class ndsubset_dev_t {
     }
     kernel_launch(p, kernel, m_array, subset.m_array, m_begin, subset.m_begin,
                   m_ext);
-    GpuSafeCall(gpuDeviceSynchronize());
+    GpuSafeCall(gpuStreamSynchronize(m_stream));
     GpuCheckError();
   }
 
@@ -121,7 +121,7 @@ class ndsubset_dev_t {
       p.set_stream(m_stream);
     }
     kernel_launch(p, kernel, m_array, other, m_begin, m_ext, op);
-    GpuSafeCall(gpuDeviceSynchronize());
+    GpuSafeCall(gpuStreamSynchronize(m_stream));
     GpuCheckError();
   }
 
@@ -143,7 +143,7 @@ class ndsubset_dev_t {
       p.set_stream(m_stream);
     }
     kernel_launch(p, kernel, m_array, m_begin, m_ext);
-    GpuSafeCall(gpuDeviceSynchronize());
+    GpuSafeCall(gpuStreamSynchronize(m_stream));
     GpuCheckError();
   }
 

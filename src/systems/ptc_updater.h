@@ -62,6 +62,8 @@ class ptc_updater : public system_t {
   void filter_current(int num_times, uint32_t step);
 
  protected:
+  void push_particles(value_t dt, uint32_t step, size_t begin, size_t end);
+
   // Policy objects
   std::unique_ptr<CoordPolicy<Conf>> m_coord_policy;
   std::unique_ptr<PhysicsPolicy<Conf>> m_phys_policy;

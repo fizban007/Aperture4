@@ -49,6 +49,7 @@ class exec_policy_host {
   }
 
   static void sync() {}
+  static void sync_stream() {}
 
   static const Grid<Conf::dim, typename Conf::value_t>& grid() {
     return *m_grid;

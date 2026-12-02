@@ -57,7 +57,6 @@ template class ptc_updater<Config<2>, exec_policy_gpu, coord_policy_polar>;
 // template class ptc_updater<Config<2>, exec_policy_gpu,
 // coord_policy_polar_sync_cooling>;
 
-template class ptc_updater<Config<2>, exec_policy_gpu, coord_policy_gr_ks_sph>;
 template class ptc_updater<Config<3>, exec_policy_gpu, coord_policy_gr_ks_sph>;
 
 }  // namespace Aperture

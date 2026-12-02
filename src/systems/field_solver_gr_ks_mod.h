@@ -52,6 +52,7 @@ class field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>
   virtual void update_semi_implicit(double dt, double alpha, double beta, double time) override;
   virtual void update_explicit(double dt, double time) override;
 
+  void assemble_total_fields() override;
   virtual void compute_divs_e_b() override;
   virtual void compute_flux() override;
   virtual void compute_EB_sqr() override;

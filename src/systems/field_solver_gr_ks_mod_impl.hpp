@@ -855,6 +855,21 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_dD_dt(
 
 template <typename Conf, template <class> class ExecPolicy>
 void
+field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::assemble_total_fields() {
+  ExecPolicy<Conf>::launch([] LAMBDA(auto et, auto bt, auto e0, auto b0, auto e, auto b) {
+    auto ext = ExecPolicy<Conf>::grid().extent();
+    ExecPolicy<Conf>::loop(Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto i) {
+      for (int c = 0; c < 3; ++c) {
+        et[c][i] = e0[c][i] + e[c][i];
+        bt[c][i] = b0[c][i] + b[c][i];
+      }
+    });
+  }, *this->Etotal, *this->Btotal, *this->E0, *this->B0, *this->E, *this->B);
+  ExecPolicy<Conf>::sync_stream();  // Complete the timed field update.
+}
+
+template <typename Conf, template <class> class ExecPolicy>
+void
 field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
     double dt) {
   // The following implements the 2nd order predictor-corrector scheme, aka Heun
@@ -1544,7 +1559,7 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_divs_e_b() {
         },
         this->E, this->B, this->divE, this->divB, m_ks_grid.get_grid_ptrs());
   }
-  ExecPolicy<Conf>::sync();
+  ExecPolicy<Conf>::sync_stream();
   if (this->m_comm != nullptr) {
     this->m_comm->send_guard_cells(*(this->divB));
     this->m_comm->send_guard_cells(*(this->divE));
@@ -1619,7 +1634,7 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_flux() {
         },
         this->flux, this->Btotal, m_ks_grid.get_grid_ptrs());
   }
-  ExecPolicy<Conf>::sync();
+  ExecPolicy<Conf>::sync_stream();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -1665,7 +1680,7 @@ field_solver_mod<Conf, ExecPolicy,
       },
       DdotB, Bmag, Jmag, this->Etotal, this->Btotal, this->J,
       m_ks_grid.get_grid_ptrs());
-  ExecPolicy<Conf>::sync();
+  ExecPolicy<Conf>::sync_stream();
 }
 
 }  // namespace Aperture

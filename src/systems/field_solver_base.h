@@ -45,6 +45,7 @@ class field_solver_base : public system_t {
   virtual void update_explicit(double dt, double time);
   virtual void update_semi_implicit(double dt, double alpha, double beta,
                                     double time);
+  virtual void assemble_total_fields();
   virtual void compute_divs_e_b();
   virtual void compute_flux();
   virtual void compute_EB_sqr();

@@ -45,6 +45,8 @@ class coord_policy_gr_ks_sph {
   coord_policy_gr_ks_sph(const grid_t<Conf> &grid)
       : m_grid(dynamic_cast<const grid_type &>(grid)) {
     m_a = m_grid.a;
+    if constexpr (Conf::dim == 2)
+      sim_env().params().get_value("gr_ks_picard_tol", m_picard_tol);
     vec_t<value_t, Conf::dim> sim_lower, sim_size;
     sim_env().params().get_vec_t("lower", sim_lower);
     sim_env().params().get_vec_t("size", sim_size);
@@ -95,8 +97,9 @@ class coord_policy_gr_ks_sph {
     x_global[1] = x2(x_global[1]);
 
     if (!check_flag(context.flag, PtcFlag::ignore_EM)) {
-      gr_ks_boris_update(m_a, x_global, context.p, context.gamma, context.B,
-                         context.E, 0.5f * dt, context.q / context.m);
+      gr_ks_boris_update<value_t, Conf::dim == 2>(
+          m_a, x_global, context.p, context.gamma, context.B, context.E,
+          0.5f * dt, context.q / context.m);
       // printf("%f, %f, %f\n", context.B[0], context.B[1], context.B[2]);
     }
 
@@ -116,8 +119,9 @@ class coord_policy_gr_ks_sph {
 
       // Note: context.p stores the lower components u_i, while gamma is upper
       // u^0.
-      gr_ks_boris_update(m_a, x_global, context.p, context.gamma, context.B,
-                         context.E, 0.5f * dt, context.q / context.m);
+      gr_ks_boris_update<value_t, Conf::dim == 2>(
+          m_a, x_global, context.p, context.gamma, context.B, context.E,
+          0.5f * dt, context.q / context.m);
     }
   }
 
@@ -129,7 +133,12 @@ class coord_policy_gr_ks_sph {
                           bool is_photon) const {
     vec_t<value_t, 3> x_global = new_x;
     // Both new_x and u are updated
-    const auto dr = gr_ks_geodesic_advance(m_a, dt, new_x, context.p, is_photon);
+    value_t dr;
+    if constexpr (Conf::dim == 2)
+      dr = gr_ks_geodesic_advance_2d(m_a, dt, new_x, context.p, is_photon,
+                                     m_picard_tol).dr;
+    else
+      dr = gr_ks_geodesic_advance(m_a, dt, new_x, context.p, is_photon);
 
     if constexpr (Conf::dim == 2) {
       if (new_x[1] < 0.0) {
@@ -315,7 +324,7 @@ class coord_policy_gr_ks_sph {
           });
         },
         ptc);
-    ExecPolicy::sync();
+    // The updater completes both exclusion sweeps together.
   }
 
   // Position validator suitable for ptc_injector::inject_pairs. operator()
@@ -354,6 +363,7 @@ class coord_policy_gr_ks_sph {
  private:
   const grid_type &m_grid;
   value_t m_a;
+  value_t m_picard_tol = sizeof(value_t) == sizeof(float) ? 1.e-6 : 1.e-12;
   value_t m_theta_min = 0.0;
   value_t m_theta_max = M_PI;
   // vec_t<typename Conf::multi_array_t::cref_t, 3> m_E;

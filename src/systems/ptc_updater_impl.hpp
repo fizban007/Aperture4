@@ -188,7 +188,11 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update(
     double dt, uint32_t step) {
   Logger::print_detail("Updating {} particles", ptc->number());
   // timer::stamp();
-  update_particles(dt, step);
+  push_particles(dt, step, 0, ptc->number());
+  // Optional host policy callbacks may inspect the completed push.
+  if constexpr (traits::has_update<CoordPolicy<Conf>, void(ExecPolicy<Conf>)>::value ||
+                traits::has_update<PhysicsPolicy<Conf>, void(ExecPolicy<Conf>)>::value)
+    ExecPolicy<Conf>::sync_stream();
   // timer::show_duration_since_stamp("update", "ms");
 
   // if (traits::has_update<CoordPolicy<Conf>,
@@ -230,7 +234,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update(
   if (m_comm != nullptr) {
     m_comm->send_particles(*ptc, m_grid);
   }
-  ExecPolicy<Conf>::sync();
+  // Incoming particles and the following kernels share the default stream.
   // timer::show_duration_since_stamp("send_particles", "ms");
 
   Logger::print_detail("Finished sending particles");
@@ -269,7 +273,7 @@ template <typename Conf, template <class> class ExecPolicy,
           template <class> class CoordPolicy,
           template <class> class PhysicsPolicy>
 void
-ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update_particles(
+ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
     value_t dt, uint32_t step, size_t begin, size_t end) {
   J->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   rho_total->init_dev(typename ExecPolicy<Conf>::exec_tag{});
@@ -277,7 +281,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update_particles(
     Rho[i]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   }
 
-  if (end - begin <= 0) return;
+  if (begin >= end) return;
   int rho_interval = m_rho_interval;
   auto charges = m_charges;
   auto masses = m_masses;
@@ -447,10 +451,19 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update_particles(
   // timer::stamp("process");
   coord_policy.template process_J_Rho<ExecPolicy<Conf>>(*J, Rho, *rho_total, dt,
                                                         deposit_rho);
-  // update_particles is also a standalone, timed API.
-  ExecPolicy<Conf>::sync();
+
   // timer::show_duration_since_stamp("ptc update process J rho", "ms",
   // "process");
+}
+
+template <typename Conf, template <class> class ExecPolicy,
+          template <class> class CoordPolicy,
+          template <class> class PhysicsPolicy>
+void
+ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update_particles(
+    value_t dt, uint32_t step, size_t begin, size_t end) {
+  push_particles(dt, step, begin, end);
+  ExecPolicy<Conf>::sync_stream();  // Standalone timed API, including empty ranges.
 }
 
 template <typename Conf, template <class> class ExecPolicy,
@@ -520,7 +533,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update_photons(
         // ph, Rho_ph, grid);
       },
       *ph, *rho_ph);
-  ExecPolicy<Conf>::sync();
+  ExecPolicy<Conf>::sync_stream();
 }
 
 template <typename Conf, template <class> class ExecPolicy,
@@ -551,7 +564,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::clear_guard_cells() {
   traits::call_clear_excluded_ptc_if_exists(*m_coord_policy, ExecPolicy<Conf>{},
                                             *ptc);
 
-  if (ph != nullptr) {
+  if (ph != nullptr && ph->number() > 0) {
     auto ph_num = ph->number();
     ExecPolicy<Conf>::launch(
         [ph_num] LAMBDA(auto ph) {
@@ -571,6 +584,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::clear_guard_cells() {
     traits::call_clear_excluded_ptc_if_exists(*m_coord_policy,
                                               ExecPolicy<Conf>{}, *ph);
   }
+  ExecPolicy<Conf>::sync_stream();  // Updater completion and standalone guard sweeps.
 }
 
 template <typename Conf, template <class> class ExecPolicy,
@@ -693,7 +707,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::fill_multiplicity(
         // ptc, rng);
       },
       *ptc, *rng_states);
-  ExecPolicy<Conf>::sync();
+  ExecPolicy<Conf>::sync_stream();
   ptc->set_num(ptc->number() + 2 * mult * m_grid.extent().size());
 
   // ptc->sort_by_cell(typename ExecPolicy<Conf>::exec_tag{},

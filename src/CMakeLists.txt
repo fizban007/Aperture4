@@ -57,6 +57,7 @@ if (use_cuda OR use_hip)
     "systems/gather_momentum_space.hip.cpp"
     "systems/gather_tracked_ptc.hip.cpp"
     "systems/ptc_updater.hip.cpp"
+    "systems/ptc_updater_gr2d.hip.cpp"
     "systems/radiative_transfer.hip.cpp"
     "systems/vlasov_solver.hip.cpp"
     )
@@ -64,6 +65,10 @@ if (use_cuda OR use_hip)
     set_source_files_properties(${Aperture_dev_src} PROPERTIES LANGUAGE CUDA)
   elseif(use_hip)
     set_source_files_properties(${Aperture_dev_src} PROPERTIES LANGUAGE HIP)
+    if(APERTURE_GR2D_FAST_DIV)
+      set_property(SOURCE systems/ptc_updater_gr2d.hip.cpp APPEND PROPERTY
+        COMPILE_OPTIONS -fno-hip-fp32-correctly-rounded-divide-sqrt)
+    endif()
   endif()
 
   add_library(Aperture_dev ${Aperture_dev_src})

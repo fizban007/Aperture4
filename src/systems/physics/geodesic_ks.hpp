@@ -25,28 +25,14 @@
 
 namespace Aperture {
 
-// This is declared as a template function so that we can write it in a header
-// file rather than an individual cpp/cuda file
-template <typename value_t = Scalar>
-HOST_DEVICE vec_t<value_t, 3>
-geodesic_ks_u_rhs(value_t a, const vec_t<value_t, 3>& x,
-                  const vec_t<value_t, 3>& u, bool is_photon = false) {
-  using metric = Metric_KS::spatial<value_t>;
+// Momentum gradient shared by the standalone RHS and the fused 2D midpoint.
+template <typename value_t>
+HD_INLINE vec_t<value_t, 3>
+geodesic_ks_gradient(value_t a, value_t r, value_t sth, value_t cth,
+                     value_t alpha, value_t u0, value_t rho2,
+                     const vec_t<value_t, 3>& u) {
   vec_t<value_t, 3> result;
-  result[2] = 0.0f;  // u_phi is conserved and does not need update
-
-  value_t r = x[0];
-  value_t th = x[1];
-  // regularize theta from the axis
-  // if (th < 1.0e-5f) th = 1.0e-5f;
-  // if (th > M_PI - 1.0e-5f) th = M_PI - 1.0e-5f;
-
-  value_t sth = math::sin(th);
-  value_t cth = math::cos(th);
-  value_t alpha = metric::alpha(a, r, sth, cth);
-  value_t u0 = metric::u0(a, r, sth, cth, u, is_photon);
-  value_t rho2 = metric::rho2(a, r, sth, cth);
-
+  result[2] = 0;
   // first term -\alpha u^0 \partial_i \alpha
   value_t factor = math::sqrt(cube(1.0f + 2.0f * r / rho2)) * square(rho2);
   result[0] = -alpha * u0 * (r * r - square(a * cth)) / factor;
@@ -76,6 +62,27 @@ geodesic_ks_u_rhs(value_t a, const vec_t<value_t, 3>& x,
                u0;
 
   return result;
+}
+
+template <typename value_t = Scalar>
+HOST_DEVICE vec_t<value_t, 3>
+geodesic_ks_u_rhs(value_t a, const vec_t<value_t, 3>& x,
+                  const vec_t<value_t, 3>& u, bool is_photon = false) {
+  using metric = Metric_KS::spatial<value_t>;
+
+  value_t r = x[0];
+  value_t th = x[1];
+  // regularize theta from the axis
+  // if (th < 1.0e-5f) th = 1.0e-5f;
+  // if (th > M_PI - 1.0e-5f) th = M_PI - 1.0e-5f;
+
+  value_t sth = math::sin(th);
+  value_t cth = math::cos(th);
+  value_t alpha = metric::alpha(a, r, sth, cth);
+  value_t u0 = metric::u0(a, r, sth, cth, u, is_photon);
+  value_t rho2 = metric::rho2(a, r, sth, cth);
+
+  return geodesic_ks_gradient(a, r, sth, cth, alpha, u0, rho2, u);
 }
 
 template <typename value_t = Scalar>

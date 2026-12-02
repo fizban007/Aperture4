@@ -48,35 +48,72 @@ namespace Aperture {
 // (axisymmetric metric — geodesic_ks_u_rhs sets that component to 0).
 // =========================================================================
 
-template <typename value_t>
+// Quantities shared by the spatial velocity, momentum gradient and Boris
+// rotations at a single physical (r, theta) in the spherical 2D policy.
+template <typename T>
+struct ks_metric_2d {
+  T a, r, sth, cth, rho2, inv_rho2, g11, alpha, beta, gu11;
+
+  HD_INLINE ks_metric_2d(T spin, T radius, T theta)
+      : a(spin),
+        r(radius),
+        sth(math::sin(theta)),
+        cth(math::cos(theta)),
+        rho2(r * r + a * a * cth * cth),
+        inv_rho2(T(1) / rho2),
+        g11(T(1) + T(2) * r * inv_rho2),
+        alpha(T(1) / math::sqrt(g11)),
+        beta(T(2) * r / (rho2 + T(2) * r)),
+        gu11((a * a + r * r) * inv_rho2 - beta) {}
+
+  HD_INLINE T u0(const vec_t<T, 3> &u, bool photon = false) const {
+    const T norm = gu11 * u[0] * u[0] +
+                   inv_rho2 * (u[1] * u[1] + u[2] * (u[2] / square(sth)) +
+                               T(2) * a * u[0] * u[2]);
+    return math::sqrt(norm + (photon ? T(0) : T(1))) / alpha;
+  }
+};
+
+template <typename value_t, bool spherical_2d = false>
 HOST_DEVICE void
 gr_ks_boris_update(value_t a, const vec_t<value_t, 3> &x, vec_t<value_t, 3> &u,
                    value_t &gamma, const vec_t<value_t, 3> &B,
                    const vec_t<value_t, 3> &D, value_t dt, value_t e_over_m) {
   using metric = Metric_KS::spatial<value_t>;
-  value_t sth = math::sin(x[1]);
-  value_t cth = math::cos(x[1]);
-
-  value_t g_13 = metric::g_13(a, x[0], sth, cth);
-  value_t g_11 = metric::g_11(a, x[0], sth, cth);
-  value_t g_22 = metric::g_22(a, x[0], sth, cth);
-  value_t g_33 = metric::g_33(a, x[0], sth, cth);
-  value_t gu11 = metric::gu11(a, x[0], sth, cth);
-  value_t gu22 = metric::gu22(a, x[0], sth, cth);
-  value_t gu33 = metric::gu33(a, x[0], sth, cth);
-  value_t gu13 = metric::gu13(a, x[0], sth, cth);
-  value_t sqrtg = metric::sqrt_gamma(a, x[0], sth, cth);
+  const ks_metric_2d<value_t> position(a, x[0], x[1]);
+  const auto sth = position.sth, cth = position.cth;
+  const auto alpha =
+      spherical_2d ? position.alpha : metric::alpha(a, x[0], sth, cth);
+  const auto g_11 =
+      spherical_2d ? position.g11 : metric::g_11(a, x[0], sth, cth);
+  const auto g_22 =
+      spherical_2d ? position.rho2 : metric::g_22(a, x[0], sth, cth);
+  const auto g_13 =
+      spherical_2d ? -a * square(sth) * g_11 : metric::g_13(a, x[0], sth, cth);
+  const auto g_33 = spherical_2d ? metric::Sigma(a, x[0], sth, cth) *
+                                       square(sth) * position.inv_rho2
+                                 : metric::g_33(a, x[0], sth, cth);
+  const auto gu11 =
+      spherical_2d ? position.gu11 : metric::gu11(a, x[0], sth, cth);
+  const auto gu22 =
+      spherical_2d ? position.inv_rho2 : metric::gu22(a, x[0], sth, cth);
+  const auto gu33 =
+      spherical_2d ? gu22 / square(sth) : metric::gu33(a, x[0], sth, cth);
+  const auto gu13 = spherical_2d ? a * gu22 : metric::gu13(a, x[0], sth, cth);
+  const auto sqrtg = spherical_2d ? position.rho2 * sth / alpha
+                                  : metric::sqrt_gamma(a, x[0], sth, cth);
 
   vec_t<value_t, 3> D_l(0.0f);
   D_l[0] = g_11 * D[0] + g_13 * D[2];
   D_l[1] = g_22 * D[1];
   D_l[2] = g_33 * D[2] + g_13 * D[0];
-  D_l *= 0.5f * dt * e_over_m * metric::alpha(a, x[0], sth, cth);
+  D_l *= 0.5f * dt * e_over_m * alpha;
 
   vec_t<value_t, 3> u_minus = u + D_l;
 
-  vec_t<value_t, 3> t =
-      B * 0.5f * dt * e_over_m / metric::u0(a, x[0], sth, cth, u_minus);
+  vec_t<value_t, 3> t = B * 0.5f * dt * e_over_m /
+                        (spherical_2d ? position.u0(u_minus)
+                                      : metric::u0(a, x[0], sth, cth, u_minus));
   value_t t2 = g_11 * t[0] * t[0] + g_22 * t[1] * t[1] + g_33 * t[2] * t[2] +
                2.0f * g_13 * t[0] * t[2];
   value_t s = 2.0f / (1.0f + t2);
@@ -102,7 +139,7 @@ gr_ks_boris_update(value_t a, const vec_t<value_t, 3> &x, vec_t<value_t, 3> &u,
           ((gu11 * u_prime[0] + gu13 * u_prime[2]) * t[1] -
            gu22 * u_prime[1] * t[0]) *
           s;
-  gamma = metric::u0(a, x[0], sth, cth, u, false);
+  gamma = spherical_2d ? position.u0(u) : metric::u0(a, x[0], sth, cth, u, false);
 }
 
 template <typename value_t>
@@ -224,7 +261,53 @@ gr_ks_geodesic_advance(value_t a, value_t dt, vec_t<value_t, 3> &x,
     x = x1;
     u = u1;
     return dr;
-  // }
+    // }
+}
+
+// Axisymmetry makes phi cyclic and u_phi constant. Test the change in
+// midpoint derivatives before adding dt * velocity to a rounded position.
+template <typename T>
+struct ks_midpoint_result {
+  T dr;
+  int sweeps;
+};
+
+template <typename T>
+HD_INLINE ks_midpoint_result<T>
+gr_ks_geodesic_advance_2d(T a, T dt, vec_t<T, 3> &x, vec_t<T, 3> &u,
+                          bool photon, T tol) {
+  vec_t<T, 3> velocity(T(0)), force(T(0));
+  int sweeps = 0;
+  while (sweeps < 5) {
+    const T r = x[0] + (dt * T(0.5)) * velocity[0];
+    const T th = x[1] + (dt * T(0.5)) * velocity[1];
+    const auto um = u + force * (dt * T(0.5));
+    const ks_metric_2d<T> m(a, r, th);
+    const T u0 = m.u0(um, photon);
+    const T inv_u0 = T(1) / u0;
+    const T angular = m.inv_rho2 * inv_u0;
+    const vec_t<T, 3> next_v(
+        (m.gu11 * um[0] + a * um[2] * m.inv_rho2) * inv_u0 - m.beta,
+        um[1] * angular, (um[2] / square(m.sth) + a * um[0]) * angular);
+    const auto next_f =
+        geodesic_ks_gradient(a, r, m.sth, m.cth, m.alpha, u0, m.rho2, um);
+    ++sweeps;
+    bool converged = tol > 0 && sweeps > 1;
+    if (converged) {
+      for (int k = 0; k < 3; ++k)
+        converged &= math::abs(next_v[k] - velocity[k]) <
+                     tol * (T(1) + math::abs(next_v[k]));
+      for (int k = 0; k < 2; ++k)
+        converged &= math::abs(next_f[k] - force[k]) <
+                     tol * (T(1) + math::abs(next_f[k]));
+    }
+    velocity = next_v;
+    force = next_f;
+    if (converged) break;
+  }
+  x += velocity * dt;
+  u += force * dt;
+  return {velocity[0] * dt, sweeps};
 }
 
 }  // namespace Aperture

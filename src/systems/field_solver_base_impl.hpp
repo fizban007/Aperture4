@@ -101,6 +101,15 @@ field_solver_base<Conf>::register_data_components_impl(MemType type) {
 
 template <typename Conf>
 void
+field_solver_base<Conf>::assemble_total_fields() {
+  this->Etotal->copy_from(*(this->E0));
+  this->Etotal->add_by(*(this->E));
+  this->Btotal->copy_from(*(this->B0));
+  this->Btotal->add_by(*(this->B));
+}
+
+template <typename Conf>
+void
 field_solver_base<Conf>::update(double dt, uint32_t step) {
   double time = sim_env().get_time();
   if (m_use_implicit)
@@ -108,10 +117,7 @@ field_solver_base<Conf>::update(double dt, uint32_t step) {
   else
     this->update_explicit(dt, time);
 
-  this->Etotal->copy_from(*(this->E0));
-  this->Etotal->add_by(*(this->E));
-  this->Btotal->copy_from(*(this->B0));
-  this->Btotal->add_by(*(this->B));
+  assemble_total_fields();
 
   if (step % this->m_data_interval == 0) {
     this->compute_flux();

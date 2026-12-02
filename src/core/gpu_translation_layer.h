@@ -44,6 +44,8 @@ using gpuFuncAttributes = hipFuncAttributes;
 
 #define gpuSuccess hipSuccess
 #define gpuDeviceSynchronize() hipDeviceSynchronize()
+#define gpuStreamSynchronize hipStreamSynchronize
+#define gpuMemsetAsync hipMemsetAsync
 #define gpuGetLastError() hipGetLastError()
 #define gpuGetErrorString(err) hipGetErrorString(err)
 #define gpuGetDevice(devId) hipGetDevice(devId)
@@ -78,6 +80,8 @@ using gpuFuncAttributes = cudaFuncAttributes;
 
 #define gpuSuccess cudaSuccess
 #define gpuDeviceSynchronize() cudaDeviceSynchronize()
+#define gpuStreamSynchronize cudaStreamSynchronize
+#define gpuMemsetAsync cudaMemsetAsync
 #define gpuGetLastError() cudaGetLastError()
 #define gpuGetErrorString(err) cudaGetErrorString(err)
 #define gpuGetDevice(devId) cudaGetDevice(devId)

@@ -29,7 +29,7 @@
 
 #include <thrust/binary_search.h>
 #include <thrust/device_ptr.h>
-#include <thrust/gather.h>
+#include <thrust/copy.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/replace.h>
 #include <thrust/sort.h>
@@ -70,8 +70,6 @@ compute_target_buffers(const uint32_t* cells, size_t offset, size_t num,
         }
       },
       cells, buffer_num.dev_ptr(), index);
-  GpuSafeCall(gpuDeviceSynchronize());
-  GpuCheckError();
 }
 
 template <typename Conf, typename PtcPtrs, typename SinglePtc>
@@ -131,8 +129,6 @@ copy_component_to_buffer(PtcPtrs ptc_data, size_t offset, size_t num,
         }
       },
       ptc_data, index, ptc_buffers.dev_ptr());
-  GpuSafeCall(gpuDeviceSynchronize());
-  GpuCheckError();
 }
 
 template <typename BufferType>
@@ -156,15 +152,14 @@ ptc_rearrange_arrays(exec_tags::device, particles_base<BufferType>& data,
       data.get_dev_ptrs(), ptc,
       [offset, num, &skip, &data](const char* name, auto& x, auto& u) {
         typedef typename std::remove_reference<decltype(x)>::type x_type;
-        auto ptr_index = thrust::device_pointer_cast(data.index().dev_ptr());
         if (std::strcmp(name, skip.c_str()) == 0) return;
 
-        auto x_ptr = thrust::device_pointer_cast(x + offset);
-        auto tmp_ptr = thrust::device_pointer_cast(
-            reinterpret_cast<x_type>(data.tmp_data().dev_ptr()));
-        thrust::gather(ptr_index, ptr_index + num, x_ptr, tmp_ptr);
-        thrust::copy_n(tmp_ptr, num, x_ptr);
-        GpuCheckError();
+        auto tmp_ptr = reinterpret_cast<x_type>(data.tmp_data().dev_ptr());
+        kernel_launch([num] __device__(const size_t* indices, x_type src, x_type tmp) {
+          for (auto i : grid_stride_range(size_t(0), num)) tmp[i] = src[indices[i]];
+        }, data.index().dev_ptr(), x + offset, tmp_ptr);
+        GpuSafeCall(gpuMemcpyAsync(x + offset, tmp_ptr, num * sizeof(*x),
+                                   gpuMemcpyDeviceToDevice, 0));
       });
 }
 
@@ -255,7 +250,7 @@ ptc_sort_by_cell(exec_tags::device, particles_base<BufferType>& ptc,
     ptc.set_num(last_segment * ptc.sort_segment_size() +
                 ptc.segment_nums()[last_segment]);
 
-    GpuSafeCall(gpuDeviceSynchronize());
+    GpuSafeCall(gpuStreamSynchronize(0));
     GpuCheckError();
   }
 }
@@ -293,7 +288,7 @@ ptc_append(exec_tags::device, particles_base<BufferType>& ptc,
         ptrs.id[pos] = rank + atomic_add(&ptc_id[0], 1);
       },
       ptc.get_dev_ptrs(), ptc.number(), ptc.ptc_id().dev_ptr());
-  GpuSafeCall(gpuDeviceSynchronize());
+  GpuSafeCall(gpuStreamSynchronize(0));
   // m_number += 1;
   ptc.set_num(ptc.number() + 1);
 }
@@ -361,7 +356,7 @@ ptc_copy_from_buffer(exec_tags::device, particles_base<BufferType>& ptc,
           }
         },
         ptc.get_dev_ptrs(), buf.dev_ptr());
-    // GpuSafeCall(gpuDeviceSynchronize());
+    // GpuSafeCall(gpuStreamSynchronize(0));
   }
   if (dst_idx + num > ptc.number()) ptc.set_num(dst_idx + num);
 }
@@ -386,23 +381,19 @@ ptc_copy_to_comm_buffers(
     // timer::stamp("compute_buffer");
     // Lazy resize the tmp arrays
     ptc_resize_tmp_arrays(ptc);
-    ptc.zone_buffer_num().assign_dev(0);
-
-    for (int n = 0; n < ptc.number() / ptc.sort_segment_size() + 1; n++) {
-      size_t offset = n * ptc.sort_segment_size();
-      // Logger::print_debug("offset is {}, n is {}", offset, n);
-
-      ptc.index().assign_dev(0, ptc.sort_segment_size(), size_t(-1));
-      // auto ptr_idx = thrust::device_pointer_cast(m_index.dev_ptr());
-      compute_target_buffers<Conf>(
-          ptc.cell.dev_ptr(), offset, ptc.sort_segment_size(),
-          ptc.zone_buffer_num(), ptc.index().dev_ptr());
-
-      copy_component_to_buffer<Conf>(ptc.get_dev_ptrs(), offset,
-                                     ptc.sort_segment_size(),
+    ptc.zone_buffer_num().assign_dev_async(0, ptc.zone_buffer_num().size(), 0, 0);
+    const auto segment = ptc.sort_segment_size();
+    for (size_t offset = 0; offset < ptc.number(); offset += segment) {
+      const auto count = std::min(segment, ptc.number() - offset);
+      ptc.index().assign_dev_async(0, count, size_t(-1), 0);
+      compute_target_buffers<Conf>(ptc.cell.dev_ptr(), offset, count,
+                                   ptc.zone_buffer_num(), ptc.index().dev_ptr());
+      copy_component_to_buffer<Conf>(ptc.get_dev_ptrs(), offset, count,
                                      ptc.index().dev_ptr(), buf_ptrs);
     }
 
+    // Also covers managed counters, for which copy_to_host() is a no-op.
+    GpuSafeCall(gpuStreamSynchronize(0));
     ptc.zone_buffer_num().copy_to_host();
     // timer::show_duration_since_stamp("Computing target buffers", "ms",
     // "compute_buffer");

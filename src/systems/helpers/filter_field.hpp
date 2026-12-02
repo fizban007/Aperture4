@@ -223,7 +223,7 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
       tmp, field);
   // The scratch copy follows the filter on the same stream.
   // Note: This drops the guard cell content in the original field array
-  field.copy_from(tmp);
+  field.copy_from_on_stream(tmp);
 }
 
 template <typename ExecPolicy, int Dim, typename value_t, typename Idx_t>
@@ -277,7 +277,7 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
       tmp, field, geom_factor);
   // The scratch copy follows the filter on the same stream.
   // Note: This drops the guard cell content in the original field array
-  field.copy_from(tmp);
+  field.copy_from_on_stream(tmp);
 }
 
 }  // namespace Aperture

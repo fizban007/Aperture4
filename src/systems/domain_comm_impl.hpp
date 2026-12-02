@@ -52,6 +52,23 @@ namespace detail {
 // the per-component kernel+sync round-trips of the generic copy() helper.
 
 template <typename Conf, template <class> class ExecPolicy>
+void transfer_slab(typename Conf::multi_array_t& dst, typename Conf::multi_array_t& src,
+                   index_t<Conf::dim> dst_pos, index_t<Conf::dim> src_pos,
+                   extent_t<Conf::dim> slab, bool add) {
+  const auto dst_ext = dst.extent(), src_ext = src.extent();
+  ExecPolicy<Conf>::launch([=] LAMBDA(auto out, auto in) {
+    using idx = idx_col_major_t<Conf::dim>;
+    ExecPolicy<Conf>::loop(idx(0, slab), idx(slab.size(), slab), [&] LAMBDA(auto n) {
+      const auto pos = get_pos(n, slab);
+      auto& value = out[out.get_idx(dst_pos + pos, dst_ext)];
+      auto input = in[in.get_idx(src_pos + pos, src_ext)];
+      if (add) value += input;
+      else value = input;
+    });
+  }, dst, src);
+}
+
+template <typename Conf, template <class> class ExecPolicy>
 void
 pack_vec_slab(typename Conf::multi_array_t &buf, vector_field<Conf> &f,
               const index_t<Conf::dim> &src_pos,
@@ -389,8 +406,10 @@ template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_array_guard_cells_both_dirs(
     typename Conf::multi_array_t &array, const typename Conf::grid_t &grid,
-    int dim) const {
-  if (dim < 0 || dim >= Conf::dim) return;
+    int dim, bool add) const {
+  if (dim < 0 || dim >= Conf::dim ||
+      (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
+       m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)) return;
 
   int dest[2], origin[2];
   index_t<Conf::dim> send_idx[2], recv_idx[2];
@@ -407,24 +426,25 @@ domain_comm<Conf, ExecPolicy>::send_array_guard_cells_both_dirs(
                             : m_domain_info.neighbor_left[dim]);
     send_idx[di] = index_t<Conf::dim>{};
     send_idx[di][dim] =
-        (dir == -1 ? grid.guard[dim] : grid.dims[dim] - 2 * grid.guard[dim]);
+        dir == -1 ? (add ? 0 : grid.guard[dim])
+                  : grid.dims[dim] - (add ? 1 : 2) * grid.guard[dim];
     recv_idx[di] = index_t<Conf::dim>{};
-    recv_idx[di][dim] = (dir == -1 ? grid.dims[dim] - grid.guard[dim] : 0);
+    recv_idx[di][dim] = dir == -1 ? grid.dims[dim] - (add ? 2 : 1) * grid.guard[dim]
+                                 : (add ? grid.guard[dim] : 0);
 
     if (dest[di] == m_cart_rank && origin[di] == m_cart_rank) {
       // Single rank periodic in this dimension: direct in-array copy
       use_mpi[di] = false;
-      copy(typename ExecPolicy<Conf>::exec_tag{}, array, array, recv_idx[di],
-           send_idx[di], m_send_buffers[bi].extent());
+      detail::transfer_slab<Conf, ExecPolicy>(array, array, recv_idx[di], send_idx[di],
+                                              m_send_buffers[bi].extent(), add);
     } else {
       use_mpi[di] = true;
-      copy(typename ExecPolicy<Conf>::exec_tag{}, m_send_buffers[bi], array,
-           index_t<Conf::dim>{}, send_idx[di], m_send_buffers[bi].extent());
-      if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-        m_send_buffers[bi].copy_to_host();
-      }
+      if (dest[di] != MPI_PROC_NULL)
+        detail::transfer_slab<Conf, ExecPolicy>(m_send_buffers[bi], array, {},
+                                                send_idx[di], m_send_buffers[bi].extent(), false);
     }
   }
+  ExecPolicy<Conf>::sync_stream();
 
   // Both directions in flight concurrently; the tag separates them in case
   // both messages share a source (2 ranks periodic in this dimension).
@@ -437,6 +457,8 @@ domain_comm<Conf, ExecPolicy>::send_array_guard_cells_both_dirs(
       send_ptr = m_send_buffers[bi].dev_ptr();
       recv_ptr = m_recv_buffers[bi].dev_ptr();
     }
+    if constexpr (m_is_device && !use_cuda_mpi)
+      if (dest[di] != MPI_PROC_NULL) m_send_buffers[bi].copy_to_host();
     MPI_Irecv(recv_ptr, m_recv_buffers[bi].size(), m_scalar_type, origin[di],
               di, m_cart, &reqs[nreq++]);
     MPI_Isend(send_ptr, m_send_buffers[bi].size(), m_scalar_type, dest[di], di,
@@ -444,89 +466,27 @@ domain_comm<Conf, ExecPolicy>::send_array_guard_cells_both_dirs(
   }
   if (nreq > 0) MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
 
+  bool unpacked = false;
   for (int di = 0; di < 2; di++) {
     if (!use_mpi[di] || origin[di] == MPI_PROC_NULL) continue;
     int bi = 2 * dim + di;
     if CONST_EXPR (m_is_device && !use_cuda_mpi) {
       m_recv_buffers[bi].copy_to_device();
     }
-    copy(typename ExecPolicy<Conf>::exec_tag{}, array, m_recv_buffers[bi],
-         recv_idx[di], index_t<Conf::dim>{}, m_recv_buffers[bi].extent());
+    detail::transfer_slab<Conf, ExecPolicy>(array, m_recv_buffers[bi], recv_idx[di], {},
+                                            m_recv_buffers[bi].extent(), add);
+    unpacked = true;
   }
-}
-
-template <typename Conf, template <class> class ExecPolicy>
-void
-domain_comm<Conf, ExecPolicy>::send_add_array_guard_cells_both_dirs(
-    typename Conf::multi_array_t &array, const typename Conf::grid_t &grid,
-    int dim) const {
-  if (dim < 0 || dim >= Conf::dim) return;
-
-  int dest[2], origin[2];
-  index_t<Conf::dim> send_idx[2], recv_idx[2];
-  bool use_mpi[2];
-  MPI_Request reqs[4];
-  int nreq = 0;
-
-  for (int di = 0; di < 2; di++) {
-    int dir = (di == 0 ? -1 : 1);
-    int bi = 2 * dim + di;
-    dest[di] = (dir == -1 ? m_domain_info.neighbor_left[dim]
-                          : m_domain_info.neighbor_right[dim]);
-    origin[di] = (dir == -1 ? m_domain_info.neighbor_right[dim]
-                            : m_domain_info.neighbor_left[dim]);
-    send_idx[di] = index_t<Conf::dim>{};
-    send_idx[di][dim] = (dir == -1 ? 0 : grid.dims[dim] - grid.guard[dim]);
-    recv_idx[di] = index_t<Conf::dim>{};
-    recv_idx[di][dim] =
-        (dir == -1 ? grid.dims[dim] - 2 * grid.guard[dim] : grid.guard[dim]);
-
-    if (dest[di] == m_cart_rank && origin[di] == m_cart_rank) {
-      use_mpi[di] = false;
-      add(typename ExecPolicy<Conf>::exec_tag{}, array, array, recv_idx[di],
-          send_idx[di], m_recv_buffers[bi].extent());
-    } else {
-      use_mpi[di] = true;
-      copy(typename ExecPolicy<Conf>::exec_tag{}, m_send_buffers[bi], array,
-           index_t<Conf::dim>{}, send_idx[di], m_send_buffers[bi].extent());
-      if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-        m_send_buffers[bi].copy_to_host();
-      }
-    }
-  }
-
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di]) continue;
-    int bi = 2 * dim + di;
-    auto send_ptr = m_send_buffers[bi].host_ptr();
-    auto recv_ptr = m_recv_buffers[bi].host_ptr();
-    if CONST_EXPR (m_is_device && use_cuda_mpi) {
-      send_ptr = m_send_buffers[bi].dev_ptr();
-      recv_ptr = m_recv_buffers[bi].dev_ptr();
-    }
-    MPI_Irecv(recv_ptr, m_recv_buffers[bi].size(), m_scalar_type, origin[di],
-              di, m_cart, &reqs[nreq++]);
-    MPI_Isend(send_ptr, m_send_buffers[bi].size(), m_scalar_type, dest[di], di,
-              m_cart, &reqs[nreq++]);
-  }
-  if (nreq > 0) MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
-
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di] || origin[di] == MPI_PROC_NULL) continue;
-    int bi = 2 * dim + di;
-    if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-      m_recv_buffers[bi].copy_to_device();
-    }
-    add(typename ExecPolicy<Conf>::exec_tag{}, array, m_recv_buffers[bi],
-        recv_idx[di], index_t<Conf::dim>{}, m_recv_buffers[bi].extent());
-  }
+  if (unpacked) ExecPolicy<Conf>::sync_stream();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_vector_field_guard_cells_both_dirs(
     vector_field<Conf> &field, int dim) const {
-  if (dim < 0 || dim >= Conf::dim) return;
+  if (dim < 0 || dim >= Conf::dim ||
+      (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
+       m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)) return;
 
   auto &grid = field.grid();
   int dest[2], origin[2];
@@ -552,11 +512,12 @@ domain_comm<Conf, ExecPolicy>::send_vector_field_guard_cells_both_dirs(
       use_mpi[di] = false;
       for (int n = 0; n < 3; n++) {
         auto &array = field[n];
-        copy(typename ExecPolicy<Conf>::exec_tag{}, array, array, recv_idx[di],
-             send_idx[di], m_send_buffers[bi].extent());
+        detail::transfer_slab<Conf, ExecPolicy>(array, array, recv_idx[di], send_idx[di],
+                                                m_send_buffers[bi].extent(), false);
       }
     } else {
       use_mpi[di] = true;
+      if (dest[di] == MPI_PROC_NULL) continue;
       detail::pack_vec_slab<Conf, ExecPolicy>(
           m_send_vec_buffers[bi], field, send_idx[di],
           m_send_buffers[bi].extent(), field[0].extent(),
@@ -564,7 +525,7 @@ domain_comm<Conf, ExecPolicy>::send_vector_field_guard_cells_both_dirs(
     }
   }
   // One sync covers the pack kernels of both directions
-  ExecPolicy<Conf>::sync();
+  ExecPolicy<Conf>::sync_stream();
 
   for (int di = 0; di < 2; di++) {
     if (!use_mpi[di]) continue;
@@ -575,7 +536,7 @@ domain_comm<Conf, ExecPolicy>::send_vector_field_guard_cells_both_dirs(
       send_ptr = m_send_vec_buffers[bi].dev_ptr();
       recv_ptr = m_recv_vec_buffers[bi].dev_ptr();
     } else {
-      m_send_vec_buffers[bi].copy_to_host();
+      if (dest[di] != MPI_PROC_NULL) m_send_vec_buffers[bi].copy_to_host();
     }
     MPI_Irecv(recv_ptr, m_recv_vec_buffers[bi].size(), m_scalar_type,
               origin[di], di, m_cart, &reqs[nreq++]);
@@ -597,14 +558,16 @@ domain_comm<Conf, ExecPolicy>::send_vector_field_guard_cells_both_dirs(
         m_recv_vec_buffers[bi].extent(), false);
     unpacked = true;
   }
-  if (unpacked) ExecPolicy<Conf>::sync();
+  if (unpacked) ExecPolicy<Conf>::sync_stream();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_two_vector_fields_guard_cells_both_dirs(
     vector_field<Conf> &field_a, vector_field<Conf> &field_b, int dim) const {
-  if (dim < 0 || dim >= Conf::dim) return;
+  if (dim < 0 || dim >= Conf::dim ||
+      (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
+       m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)) return;
 
   auto &grid = field_a.grid();
   vector_field<Conf> *fields[2] = {&field_a, &field_b};
@@ -632,12 +595,13 @@ domain_comm<Conf, ExecPolicy>::send_two_vector_fields_guard_cells_both_dirs(
       for (int f = 0; f < 2; f++) {
         for (int n = 0; n < 3; n++) {
           auto &array = (*fields[f])[n];
-          copy(typename ExecPolicy<Conf>::exec_tag{}, array, array,
-               recv_idx[di], send_idx[di], m_send_buffers[bi].extent());
+          detail::transfer_slab<Conf, ExecPolicy>(array, array, recv_idx[di], send_idx[di],
+                                                m_send_buffers[bi].extent(), false);
         }
       }
     } else {
       use_mpi[di] = true;
+      if (dest[di] == MPI_PROC_NULL) continue;
       detail::pack_vec2_slab<Conf, ExecPolicy>(
           m_send_vec2_buffers[bi], field_a, field_b, send_idx[di],
           m_send_buffers[bi].extent(), field_a[0].extent(),
@@ -645,7 +609,7 @@ domain_comm<Conf, ExecPolicy>::send_two_vector_fields_guard_cells_both_dirs(
     }
   }
   // One sync covers the pack kernels of both directions
-  ExecPolicy<Conf>::sync();
+  ExecPolicy<Conf>::sync_stream();
 
   for (int di = 0; di < 2; di++) {
     if (!use_mpi[di]) continue;
@@ -656,7 +620,7 @@ domain_comm<Conf, ExecPolicy>::send_two_vector_fields_guard_cells_both_dirs(
       send_ptr = m_send_vec2_buffers[bi].dev_ptr();
       recv_ptr = m_recv_vec2_buffers[bi].dev_ptr();
     } else {
-      m_send_vec2_buffers[bi].copy_to_host();
+      if (dest[di] != MPI_PROC_NULL) m_send_vec2_buffers[bi].copy_to_host();
     }
     MPI_Irecv(recv_ptr, m_recv_vec2_buffers[bi].size(), m_scalar_type,
               origin[di], di, m_cart, &reqs[nreq++]);
@@ -678,14 +642,16 @@ domain_comm<Conf, ExecPolicy>::send_two_vector_fields_guard_cells_both_dirs(
         m_recv_vec2_buffers[bi].extent());
     unpacked = true;
   }
-  if (unpacked) ExecPolicy<Conf>::sync();
+  if (unpacked) ExecPolicy<Conf>::sync_stream();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_add_vector_field_guard_cells_both_dirs(
     vector_field<Conf> &field, int dim) const {
-  if (dim < 0 || dim >= Conf::dim) return;
+  if (dim < 0 || dim >= Conf::dim ||
+      (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
+       m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)) return;
 
   auto &grid = field.grid();
   int dest[2], origin[2];
@@ -711,11 +677,12 @@ domain_comm<Conf, ExecPolicy>::send_add_vector_field_guard_cells_both_dirs(
       use_mpi[di] = false;
       for (int n = 0; n < 3; n++) {
         auto &array = field[n];
-        add(typename ExecPolicy<Conf>::exec_tag{}, array, array, recv_idx[di],
-            send_idx[di], m_send_buffers[bi].extent());
+        detail::transfer_slab<Conf, ExecPolicy>(array, array, recv_idx[di], send_idx[di],
+                                                m_send_buffers[bi].extent(), true);
       }
     } else {
       use_mpi[di] = true;
+      if (dest[di] == MPI_PROC_NULL) continue;
       detail::pack_vec_slab<Conf, ExecPolicy>(
           m_send_vec_buffers[bi], field, send_idx[di],
           m_send_buffers[bi].extent(), field[0].extent(),
@@ -723,7 +690,7 @@ domain_comm<Conf, ExecPolicy>::send_add_vector_field_guard_cells_both_dirs(
     }
   }
   // One sync covers the pack kernels of both directions
-  ExecPolicy<Conf>::sync();
+  ExecPolicy<Conf>::sync_stream();
 
   for (int di = 0; di < 2; di++) {
     if (!use_mpi[di]) continue;
@@ -734,7 +701,7 @@ domain_comm<Conf, ExecPolicy>::send_add_vector_field_guard_cells_both_dirs(
       send_ptr = m_send_vec_buffers[bi].dev_ptr();
       recv_ptr = m_recv_vec_buffers[bi].dev_ptr();
     } else {
-      m_send_vec_buffers[bi].copy_to_host();
+      if (dest[di] != MPI_PROC_NULL) m_send_vec_buffers[bi].copy_to_host();
     }
     MPI_Irecv(recv_ptr, m_recv_vec_buffers[bi].size(), m_scalar_type,
               origin[di], di, m_cart, &reqs[nreq++]);
@@ -756,7 +723,7 @@ domain_comm<Conf, ExecPolicy>::send_add_vector_field_guard_cells_both_dirs(
         m_recv_vec_buffers[bi].extent(), true);
     unpacked = true;
   }
-  if (unpacked) ExecPolicy<Conf>::sync();
+  if (unpacked) ExecPolicy<Conf>::sync_stream();
 }
 
 // template <typename Conf, template <class> class ExecPolicy>
@@ -900,7 +867,7 @@ domain_comm<Conf, ExecPolicy>::send_add_guard_cells(
     typename Conf::multi_array_t &array,
     const typename Conf::grid_t &grid) const {
   for (int d = 0; d < Conf::dim; d++) {
-    send_add_array_guard_cells_both_dirs(array, grid, d);
+    send_array_guard_cells_both_dirs(array, grid, d, true);
   }
 }
 

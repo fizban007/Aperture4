@@ -41,7 +41,6 @@ class exec_policy_gpu {
   template <typename Func, typename... Args>
   static void launch(const Func& f, Args&&... args) {
     kernel_launch(f, adapt(exec_tags::device{}, args)...);
-    GpuCheckError();
   }
 
   template <typename Func, typename Idx, typename... Args>
@@ -51,6 +50,9 @@ class exec_policy_gpu {
       f(idx, args...);
     }
   }
+
+  // launch() always enqueues on stream zero.
+  static void sync_stream() { GpuSafeCall(gpuStreamSynchronize(0)); }
 
   static void sync() {
     GpuSafeCall(gpuDeviceSynchronize());

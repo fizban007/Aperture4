@@ -73,8 +73,8 @@ template <int N, typename Conf>
 void
 field_t<N, Conf>::init_dev(exec_tags::device) {
 #ifdef GPU_ENABLED
-  if (m_memtype != MemType::host_only) {
-    for (auto& component : m_data) component.assign_dev(0);
+  if (m_memtype == MemType::host_device || m_memtype == MemType::device_only) {
+    for (auto& component : m_data) component.assign_dev_async(0, component.size(), 0, 0);
     return;
   }
 #endif

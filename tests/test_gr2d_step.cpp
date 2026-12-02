@@ -98,6 +98,87 @@ TEST_CASE("2D KS log-radius motion resolves small geodesic steps at 100 horizons
   }
 }
 
+TEST_CASE("2D KS midpoint agrees with fixed five and an fp64 trajectory",
+          "[gr2d][picard]") {
+  const float a = 0.998f;
+  const float horizon = 1 + std::sqrt(1 - a*a);
+  float r = 12, theta = 1.5f, dt = 0.000125f;
+  vec_t<float, 3> momentum(0.16f, 0.03f, 3.8f);
+  SECTION("torus body") {}
+  SECTION("infall at 1.2 horizons") { r = 1.2f*horizon; momentum = {-0.6f, 0.13f, 0.8f}; }
+  SECTION("polar passage at theta 0.01") {
+    r = 1.2f*horizon; theta = 0.01f;
+    momentum = {-0.6f, -0.3f, 0.065f};
+    dt = 0.0004f;
+  }
+  for (bool photon : {false, true}) {
+    vec_t<float, 3> x(r, theta, 0), u = momentum, xf = x, uf = u;
+    auto fixed_cse_x = x, fixed_cse_u = u;
+    vec_t<double, 3> xd(r, theta, 0), ud(u[0], u[1], u[2]);
+    int sum = 0, max_sweeps = 0;
+    double err = 0, fixed_err = 0, mismatch = 0;
+    for (int i = 0; i < 96; ++i) {
+      auto step = gr_ks_geodesic_advance_2d(a, dt, x, u, photon, 1.e-6f);
+      REQUIRE(gr_ks_geodesic_advance_2d(a, dt, fixed_cse_x, fixed_cse_u, photon, 0.f).sweeps == 5);
+      gr_ks_geodesic_advance(a, dt, xf, uf, photon, 5);
+      gr_ks_geodesic_advance(double(a), double(dt), xd, ud, photon, 5);
+      REQUIRE(step.sweeps >= 2);
+      REQUIRE(step.sweeps <= 5);
+      max_sweeps = std::max(max_sweeps, step.sweeps);
+      sum += step.sweeps;
+      for (int k = 0; k < 3; ++k) {
+        REQUIRE(std::isfinite(x[k]));
+        REQUIRE(std::isfinite(u[k]));
+        CHECK(std::abs(x[k] - fixed_cse_x[k]) < 3.e-6*(1 + std::abs(x[k])));
+        CHECK(std::abs(u[k] - fixed_cse_u[k]) < 3.e-6*(1 + std::abs(u[k])));
+        for (auto v : {std::array<double,3>{x[k], xf[k], xd[k]},
+                       std::array<double,3>{u[k], uf[k], ud[k]}}) {
+          const auto scale = 1.0 + std::abs(v[2]);
+          err = std::max(err, std::abs(v[0]-v[2])/scale);
+          fixed_err = std::max(fixed_err, std::abs(v[1]-v[2])/scale);
+          mismatch = std::max(mismatch, std::abs(v[0]-v[1])/scale);
+        }
+      }
+    }
+    CAPTURE(r, theta, photon, sum, max_sweeps, err, fixed_err, mismatch);
+    CHECK(u[2] == momentum[2]);
+    CHECK(err < 2.e-5);
+    CHECK(mismatch < 5.e-6);
+    if (r == 12) CHECK(sum <= 96 * (photon ? 3 : 2));
+    if (theta == 0.01f) CHECK(max_sweeps == 5);
+  }
+}
+
+TEST_CASE("Signed torus radial increments agree with fp64 under charge cancellation",
+          "[gr2d][log1p]") {
+  const float a = 0.998f, dt = 0.000125f;
+  double old_sse = 0, new_sse = 0, signal = 0;
+  int old_zero = 0;
+  // Identical rounded input to all three evaluations. Pairing nearby momenta
+  // isolates the small signed radial-current signal from the individual flux.
+  for (int i = 0; i < 256; ++i) {
+    const float r = 6.2f + 0.1f*i, th = 1.25f + 0.002f*i;
+    std::array<double,3> sum{};
+    for (int charge : {-1, 1}) {
+      vec_t<float,3> x(r, th, 0), u(0.15f + 0.015f*charge, 0.02f, 3.7f);
+      vec_t<double,3> xd(r, th, 0), ud(u[0], u[1], u[2]);
+      float dr = gr_ks_geodesic_advance(a, dt, x, u);
+      double dr64 = gr_ks_geodesic_advance(double(a), double(dt), xd, ud);
+      sum[0] += charge * (std::log(x[0]) - std::log(r));
+      sum[1] += charge * std::log1p(dr/r);
+      sum[2] += charge * std::log1p(dr64/r);
+    }
+    old_zero += sum[0] == 0.0;
+    old_sse += square(sum[0] - sum[2]);
+    new_sse += square(sum[1] - sum[2]);
+    signal += square(sum[2]);
+  }
+  CAPTURE(old_zero, std::sqrt(old_sse/signal), std::sqrt(new_sse/signal));
+  CHECK(old_zero > 0);
+  CHECK(old_sse > 0.01 * signal);
+  CHECK(new_sse < 1.e-10 * signal);
+}
+
 TEST_CASE("2D KS charged push, deposit and predictor-corrector parity",
           "[gr2d][parity]") {
   configure_grid();
@@ -163,6 +244,83 @@ TEST_CASE("2D KS charged push, deposit and predictor-corrector parity",
     CAPTURE(i, observed[i], reference[i]);
     CHECK(std::abs(observed[i] - reference[i]) <= 1e-4 * reference[i]);
   }
+}
+
+namespace {
+void check_guard_exchange(bool periodic) {
+  auto& env = sim_env();
+  env.reset();
+  int ranks;
+  MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+  REQUIRE(ranks == 2);
+  env.params().add("ranks", std::vector<int64_t>{2, 1});
+  env.params().add("periodic_boundary", std::vector<bool>{periodic, periodic});
+  env.params().add("N", std::vector<int64_t>{16, 8});
+  env.params().add("guard", std::vector<int64_t>{2, 2});
+  env.params().add("ptc_buffer_size", int64_t(8));
+  env.params().add("ph_buffer_size", int64_t(8));
+  domain_comm<Conf, exec_policy_host> comm;
+  grid_t<Conf> grid(comm);
+  REQUIRE(grid.dims[0] == 12);
+  REQUIRE(grid.dims[1] == 12);
+  scalar_field<Conf> scalar(grid);
+  vector_field<Conf> a(grid), b(grid), single(grid);
+  const int rank = comm.rank();
+  auto seed = [](int rank, int x, int y) { return Scalar(1000*rank + 20*y + x + 1); };
+  for (bool add : {false, true}) {
+    for (int x = 0; x < 12; ++x) for (int y = 0; y < 12; ++y) {
+      scalar[0](x,y) = seed(rank,x,y);
+      for (int c = 0; c < 3; ++c) {
+        a[c](x,y) = (c+1)*seed(rank,x,y);
+        b[c](x,y) = (c+4)*seed(rank,x,y);
+        single[c](x,y) = a[c](x,y);
+      }
+    }
+    if (add) {
+      comm.send_add_guard_cells(scalar);
+      comm.send_add_guard_cells(a);
+      comm.send_add_guard_cells(b);
+    } else {
+      comm.send_guard_cells(scalar);
+      comm.send_guard_cells(a,b);
+      comm.send_guard_cells(single);
+    }
+    // The midpoint of each slab isolates the two independent 1D exchanges.
+    for (int dim = 0; dim < 2; ++dim) for (int n = 0; n < 12; ++n) {
+      auto value = [&](int owner, int i) {
+        return dim == 0 ? seed(owner,i,5) : seed(owner,5,i);
+      };
+      auto want = value(rank,n);
+      int peer = dim == 0 ? 1-rank : rank;
+      bool left = dim == 0 ? periodic || rank == 1 : periodic;
+      bool right = dim == 0 ? periodic || rank == 0 : periodic;
+      if (add) {
+        if (left && n >= 2 && n < 4) want += value(peer,n+8);
+        if (right && n >= 8 && n < 10) want += value(peer,n-8);
+      } else {
+        if (left && n < 2) want = value(peer,n+8);
+        if (right && n >= 10) want = value(peer,n-8);
+      }
+      const int x = dim == 0 ? n : 5, y = dim == 0 ? 5 : n;
+      CAPTURE(add, dim, n, rank);
+      CHECK(scalar[0](x,y) == want);
+      for (int c = 0; c < 3; ++c) {
+        CHECK(a[c](x,y) == (c+1)*want);
+        CHECK(b[c](x,y) == (c+4)*want);
+        if (!add) CHECK(single[c](x,y) == (c+1)*want);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+TEST_CASE("Physical guard slabs with a single peer", "[.gr2d_halo_open]") {
+  check_guard_exchange(false);
+}
+
+TEST_CASE("Periodic guard slabs with repeated and self neighbors", "[.gr2d_halo_periodic]") {
+  check_guard_exchange(true);
 }
 
 TEST_CASE("Export-time photon reduction contains each rank exactly once",

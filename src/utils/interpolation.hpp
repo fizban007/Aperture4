@@ -269,6 +269,11 @@ struct interp_t {
   // int stagger);
 };
 
+// Linear interpolation on a staggered grid. Along an axis with stagger 1 the
+// values sit on the integer nodes (f[i] at 0, f[i+1] at 1); with stagger 0 they
+// sit at the cell centres (f[i-1] at -1/2, f[i] at +1/2, f[i+1] at +3/2), so a
+// particle at x < 1/2 interpolates between f[i-1] and f[i] and one at x >= 1/2
+// between f[i] and f[i+1]. Each weight is the distance to the other value.
 template <>
 struct interp_t<1, 1> {
   template <typename value_t, typename array_t, typename Idx_t>
@@ -278,9 +283,9 @@ struct interp_t<1, 1> {
     if (stagger[0] == 1) {
       return (1.0f - x[0]) * f[idx] + x[0] * f[inc_x(idx, ext)];
     } else if (stagger[0] == 0 && x[0] < 0.5f) {
-      return (x[0] + 0.5f) * f[dec_x(idx, ext)] + (0.5f - x[0]) * f[idx];
+      return (0.5f - x[0]) * f[dec_x(idx, ext)] + (x[0] + 0.5f) * f[idx];
     } else {
-      return (x[0] - 0.5f) * f[idx] + (1.5f - x[0]) * f[inc_x(idx, ext)];
+      return (1.5f - x[0]) * f[idx] + (x[0] - 0.5f) * f[inc_x(idx, ext)];
     }
   }
 };
@@ -296,12 +301,12 @@ struct interp_t<1, 2> {
       return (1.0f - x[1]) * interp(x, f, idx, ext.subset<0, 1>(), stagger) +
              x[1] * interp(x, f, inc_y(idx, ext), ext.subset<0, 1>(), stagger);
     } else if (stagger[1] == 0 && x[1] < 0.5f) {
-      return (x[1] + 0.5f) *
+      return (0.5f - x[1]) *
                  interp(x, f, dec_y(idx, ext), ext.subset<0, 1>(), stagger) +
-             (0.5f - x[1]) * interp(x, f, idx, ext.subset<0, 1>(), stagger);
+             (x[1] + 0.5f) * interp(x, f, idx, ext.subset<0, 1>(), stagger);
     } else {
-      return (x[1] - 0.5f) * interp(x, f, idx, ext.subset<0, 1>(), stagger) +
-             (1.5f - x[1]) *
+      return (1.5f - x[1]) * interp(x, f, idx, ext.subset<0, 1>(), stagger) +
+             (x[1] - 0.5f) *
                  interp(x, f, inc_y(idx, ext), ext.subset<0, 1>(), stagger);
     }
   }
@@ -318,12 +323,12 @@ struct interp_t<1, 3> {
       return (1.0f - x[2]) * interp(x, f, idx, ext.subset<0, 2>(), stagger) +
              x[2] * interp(x, f, inc_z(idx, ext), ext.subset<0, 2>(), stagger);
     } else if (stagger[2] == 0 && x[2] < 0.5f) {
-      return (x[2] + 0.5f) *
+      return (0.5f - x[2]) *
                  interp(x, f, dec_z(idx, ext), ext.subset<0, 2>(), stagger) +
-             (0.5f - x[2]) * interp(x, f, idx, ext.subset<0, 2>(), stagger);
+             (x[2] + 0.5f) * interp(x, f, idx, ext.subset<0, 2>(), stagger);
     } else {
-      return (x[2] - 0.5f) * interp(x, f, idx, ext.subset<0, 2>(), stagger) +
-             (1.5f - x[2]) *
+      return (1.5f - x[2]) * interp(x, f, idx, ext.subset<0, 2>(), stagger) +
+             (x[2] - 0.5f) *
                  interp(x, f, inc_z(idx, ext), ext.subset<0, 2>(), stagger);
     }
   }

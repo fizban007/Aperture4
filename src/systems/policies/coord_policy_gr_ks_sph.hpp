@@ -37,16 +37,19 @@ namespace Aperture {
 // Adjacent particles can sit on opposite halves of a cell. Select the two
 // stencil indices once, before the loads, to keep both halves on one wave path.
 // Preserve the weights and nesting of interp_t<1, 2> used by the second kick.
+// On a centred axis the stencil (lo, lo + 1) is (i - 1, i) at x < 1/2, with
+// values at -1/2 and +1/2, and (i, i + 1) at x >= 1/2, with values at +1/2 and
+// +3/2; each weight is the distance to the other value.
 struct ks_linear_gather_2d {
   template <typename T, typename Ptr, typename Idx>
   HD_INLINE T operator()(const vec_t<T, 3>& x, const Ptr& f, const Idx& idx,
                          const extent_t<2>&, stagger_t stagger) const {
     const bool xl = x[0] < T(0.5), yl = x[1] < T(0.5);
     auto lo = idx.inc_x(-int(!stagger[0] && xl)).inc_y(-int(!stagger[1] && yl));
-    T x0 = stagger[0] ? T(1) - x[0] : (xl ? x[0] + T(0.5) : x[0] - T(0.5));
-    T x1 = stagger[0] ? x[0] : (xl ? T(0.5) - x[0] : T(1.5) - x[0]);
-    T y0 = stagger[1] ? T(1) - x[1] : (yl ? x[1] + T(0.5) : x[1] - T(0.5));
-    T y1 = stagger[1] ? x[1] : (yl ? T(0.5) - x[1] : T(1.5) - x[1]);
+    T x0 = stagger[0] ? T(1) - x[0] : (xl ? T(0.5) - x[0] : T(1.5) - x[0]);
+    T x1 = stagger[0] ? x[0] : (xl ? x[0] + T(0.5) : x[0] - T(0.5));
+    T y0 = stagger[1] ? T(1) - x[1] : (yl ? T(0.5) - x[1] : T(1.5) - x[1]);
+    T y1 = stagger[1] ? x[1] : (yl ? x[1] + T(0.5) : x[1] - T(0.5));
     auto hi = lo.inc_y();
     return y0 * (x0 * f[lo] + x1 * f[lo.inc_x()]) +
            y1 * (x0 * f[hi] + x1 * f[hi.inc_x()]);

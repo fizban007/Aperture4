@@ -9,6 +9,8 @@
 #include "systems/policies/exec_policy_host.hpp"
 #endif
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -235,32 +237,219 @@ TEST_CASE("KS deposit preserves all nonzero currents and densities",
   check_deposit_wave<double>();
 }
 
-TEST_CASE("Second KS gather matches the original in each half cell",
+// Gather references. Linear interpolation reproduces an affine field exactly,
+// so the affine value at the particle is an absolute reference;
+// interpolator<bspline<1>> places centred values through interp_cell and is an
+// independent implementation. Values sit at i + (1 - stagger) / 2 per axis.
+// Each stagger gets its own block of one array, along the last axis, so a
+// single field argument covers all of them.
+HD_INLINE Scalar
+gather_coef(int d) {
+  return d == 0 ? Scalar(1.25) : d == 1 ? Scalar(0.75) : d == 2 ? Scalar(-0.375) : Scalar(0.5);
+}
+HD_INLINE int
+gather_base(int d) {
+  return d == 0 ? 4 : 3;
+}
+constexpr int gather_block = 8;  // cells per stagger block along the last axis
+constexpr int gather_ns = 8;     // samples per axis
+
+buffer<Scalar>
+gather_samples() {
+  // Both sides of the centred-stencil switch at x = 1/2 and the neighbouring
+  // representable values.
+  buffer<Scalar> xs(gather_ns, Policy::data_mem_type());
+  Scalar v[gather_ns] = {0,
+                         Scalar(0.125),
+                         Scalar(0.3),
+                         std::nextafter(Scalar(0.5), Scalar(0)),
+                         Scalar(0.5),
+                         std::nextafter(Scalar(0.5), Scalar(1)),
+                         Scalar(0.7),
+                         std::nextafter(Scalar(1), Scalar(0))};
+  for (int i = 0; i < gather_ns; ++i) xs[i] = v[i];
+  xs.copy_to_device();
+  return xs;
+}
+
+template <int Dim>
+extent_t<Dim>
+gather_extent() {
+  if constexpr (Dim == 1) return extent(gather_block << 1);
+  else if constexpr (Dim == 2) return extent(9, gather_block << 2);
+  else return extent(9, 8, gather_block << 3);
+}
+
+template <int Dim>
+multi_array<Scalar, Dim>
+affine_blocks() {
+  auto ext = gather_extent<Dim>();
+  multi_array<Scalar, Dim> f(ext, Policy::data_mem_type());
+  for (auto idx : f.indices()) {
+    auto pos = idx.get_pos();
+    stagger_t st(pos[Dim - 1] / gather_block);
+    pos[Dim - 1] %= gather_block;
+    Scalar v = gather_coef(0);
+    for (int d = 0; d < Dim; ++d)
+      v += gather_coef(d + 1) * (Scalar(pos[d]) + Scalar(0.5) * Scalar(1 - st[d]));
+    f[idx] = v;
+  }
+  f.copy_to_device();
+  return f;
+}
+
+template <int Dim>
+HD_INLINE index_t<Dim>
+block_index(int st) {
+  index_t<Dim> p;
+  for (int d = 0; d < Dim; ++d) p[d] = gather_base(d);
+  p[Dim - 1] += gather_block * st;
+  return p;
+}
+
+// For every stagger and every sample combination: deviation from the affine
+// value of interp_t<1, Dim>, of interpolator<bspline<1>, Dim>, and in 2D of
+// ks_linear_gather_2d.
+template <int Dim>
+std::array<Scalar, 3>
+worst_affine_error() {
+  auto ext = gather_extent<Dim>();
+  auto f = affine_blocks<Dim>();
+  auto xs = gather_samples();
+  int per = 1;
+  for (int d = 0; d < Dim; ++d) per *= gather_ns;
+  const int count = per << Dim;
+  buffer<Scalar> err(3 * count, Policy::data_mem_type());
+  Policy::launch(
+      [ext, per, count] LAMBDA(auto f, auto xs, auto err) {
+        Policy::loop(0, count, [&] LAMBDA(int n) {
+          int st = n / per;
+          vec_t<Scalar, 3> x(0, 0, 0);
+          Scalar exact = gather_coef(0);
+          for (int d = 0, m = n % per; d < Dim; ++d, m /= gather_ns) {
+            x[d] = xs[m % gather_ns];
+            exact += gather_coef(d + 1) * (Scalar(gather_base(d)) + x[d]);
+          }
+          default_idx_t<Dim> idx(block_index<Dim>(st), ext);
+          stagger_t stagger(st);
+          err[3 * n] = interp_t<1, Dim>{}(x, f, idx, ext, stagger) - exact;
+          err[3 * n + 1] =
+              interpolator<bspline<1>, Dim>{}(x, f, idx, ext, stagger) - exact;
+          if constexpr (Dim == 2)
+            err[3 * n + 2] = ks_linear_gather_2d{}(x, f, idx, ext, stagger) - exact;
+          else
+            err[3 * n + 2] = 0;
+        });
+      },
+      f, xs, err);
+  Policy::sync_stream();
+  err.copy_to_host();
+  std::array<Scalar, 3> worst{0, 0, 0};
+  for (int n = 0; n < count; ++n)
+    for (int k = 0; k < 3; ++k)
+      worst[k] = std::max(worst[k], std::abs(err[3 * n + k]));
+  return worst;
+}
+
+TEST_CASE("KS gather and interp_t reproduce affine fields at every stagger",
+          "[gr2d][gather]") {
+  // A few float roundings of values near 4; the swapped centred weights were
+  // off by up to a full cell times the gradient (>= 0.375 here).
+  const Scalar tol = 4e-6f;
+  auto e1 = worst_affine_error<1>();
+  auto e2 = worst_affine_error<2>();
+  auto e3 = worst_affine_error<3>();
+  CAPTURE(e1[0], e1[1], e2[0], e2[1], e2[2], e3[0], e3[1]);
+  CHECK(e1[0] <= tol);  // interp_t<1, 1>
+  CHECK(e1[1] <= tol);  // interpolator<bspline<1>, 1>
+  CHECK(e2[0] <= tol);  // interp_t<1, 2>
+  CHECK(e2[1] <= tol);  // interpolator<bspline<1>, 2>
+  CHECK(e2[2] <= tol);  // ks_linear_gather_2d
+  CHECK(e3[0] <= tol);  // interp_t<1, 3>
+  CHECK(e3[1] <= tol);  // interpolator<bspline<1>, 3>
+}
+
+TEST_CASE("Second KS gather matches interp_t exactly and bspline<1> closely",
           "[gr2d][gather]") {
   auto ext = extent(8, 7);
   Conf::multi_array_t field(ext, Policy::data_mem_type());
   for (auto idx : field.indices()) field[idx] = std::sin(0.71 * idx.linear);
   field.copy_to_device();
-  constexpr int count = 4 * 9 * 9;
-  buffer<Scalar> diff(count, Policy::data_mem_type());
+  auto xs = gather_samples();
+  constexpr int count = 4 * gather_ns * gather_ns;
+  buffer<Scalar> diff(2 * count, Policy::data_mem_type());
   Policy::launch(
-      [ext] LAMBDA(auto f, auto errors) {
+      [ext] LAMBDA(auto f, auto xs, auto errors) {
         Policy::loop(0, count, [&] LAMBDA(int n) {
-          vec_t<Scalar, 3> x(Scalar(n % 9) / 9, Scalar((n / 9) % 9) / 9, 0);
-          if (n % 9 == 4) x[0] = Scalar(0.5);
-          if ((n / 9) % 9 == 4) x[1] = Scalar(0.5);
-          stagger_t stagger(n / 81);
+          vec_t<Scalar, 3> x(xs[n % gather_ns], xs[(n / gather_ns) % gather_ns], 0);
+          stagger_t stagger(n / (gather_ns * gather_ns));
           Conf::idx_t idx(index_t<2>(4, 3), ext);
-          errors[n] = ks_linear_gather_2d{}(x, f, idx, ext, stagger) -
-                      interp_t<1, 2>{}(x, f, idx, ext, stagger);
+          auto ks = ks_linear_gather_2d{}(x, f, idx, ext, stagger);
+          errors[2 * n] = ks - interp_t<1, 2>{}(x, f, idx, ext, stagger);
+          errors[2 * n + 1] =
+              ks - interpolator<bspline<1>, 2>{}(x, f, idx, ext, stagger);
         });
       },
-      field, diff);
+      field, xs, diff);
   Policy::sync_stream();
   diff.copy_to_host();
   for (int n = 0; n < count; ++n) {
     CAPTURE(n);
-    CHECK(diff[n] == 0);
+    CHECK(diff[2 * n] == 0);  // same weights, same nesting
+    CHECK(std::abs(diff[2 * n + 1]) <= 4e-7f);
+  }
+}
+
+TEST_CASE("Centred gathers return the centre value at x = 1/2",
+          "[gr2d][gather]") {
+  // Centred values (L, C, R) = (2, 5, 8) along x around index 4, constant along
+  // the other axes, which sit on nodes at x = 1/4 (weights 3/4 and 1/4 sum to 1
+  // exactly). The swapped weights returned R = 8 at x = 1/2 and L = 2 just
+  // below it.
+  auto ext1 = extent(9);
+  auto ext2 = extent(9, 8);
+  auto ext3 = extent(9, 8, 7);
+  multi_array<Scalar, 1> f1(ext1, Policy::data_mem_type());
+  multi_array<Scalar, 2> f2(ext2, Policy::data_mem_type());
+  multi_array<Scalar, 3> f3(ext3, Policy::data_mem_type());
+  for (auto idx : f1.indices()) f1[idx] = 5 + 3 * (Scalar(idx.get_pos()[0]) - 4);
+  for (auto idx : f2.indices()) f2[idx] = 5 + 3 * (Scalar(idx.get_pos()[0]) - 4);
+  for (auto idx : f3.indices()) f3[idx] = 5 + 3 * (Scalar(idx.get_pos()[0]) - 4);
+  f1.copy_to_device();
+  f2.copy_to_device();
+  f3.copy_to_device();
+  buffer<Scalar> x0(3, Policy::data_mem_type());
+  x0[0] = std::nextafter(Scalar(0.5), Scalar(0));
+  x0[1] = Scalar(0.5);
+  x0[2] = std::nextafter(Scalar(0.5), Scalar(1));
+  x0.copy_to_device();
+  buffer<Scalar> out(3 * 7, Policy::data_mem_type());
+  Policy::launch(
+      [ext1, ext2, ext3] LAMBDA(auto f1, auto f2, auto f3, auto x0, auto out) {
+        Policy::loop(0, 3, [&] LAMBDA(int n) {
+          vec_t<Scalar, 3> x(x0[n], Scalar(0.25), Scalar(0.25));
+          default_idx_t<1> i1(index_t<1>(4), ext1);
+          default_idx_t<2> i2(index_t<2>(4, 3), ext2);
+          default_idx_t<3> i3(index_t<3>(4, 3, 3), ext3);
+          auto* o = &out[7 * n];
+          o[0] = interp_t<1, 1>{}(x, f1, i1, ext1, stagger_t(0b0));
+          o[1] = interpolator<bspline<1>, 1>{}(x, f1, i1, ext1, stagger_t(0b0));
+          o[2] = interp_t<1, 2>{}(x, f2, i2, ext2, stagger_t(0b10));
+          o[3] = interpolator<bspline<1>, 2>{}(x, f2, i2, ext2, stagger_t(0b10));
+          o[4] = ks_linear_gather_2d{}(x, f2, i2, ext2, stagger_t(0b10));
+          o[5] = interp_t<1, 3>{}(x, f3, i3, ext3, stagger_t(0b110));
+          o[6] = interpolator<bspline<1>, 3>{}(x, f3, i3, ext3, stagger_t(0b110));
+        });
+      },
+      f1, f2, f3, x0, out);
+  Policy::sync_stream();
+  out.copy_to_host();
+  const Scalar eps = 8 * std::numeric_limits<Scalar>::epsilon() * 5;
+  for (int k = 0; k < 7; ++k) {
+    CAPTURE(k, out[k], out[7 + k], out[14 + k]);
+    CHECK(out[7 + k] == Scalar(5));               // x = 1/2 exactly
+    CHECK(std::abs(out[k] - Scalar(5)) <= eps);   // just below 1/2
+    CHECK(std::abs(out[14 + k] - Scalar(5)) <= eps);  // just above 1/2
   }
 }
 

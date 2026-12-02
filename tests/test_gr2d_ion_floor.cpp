@@ -7,6 +7,9 @@
 #include "systems/policies/exec_policy_host.hpp"
 #include "systems/ptc_updater.h"
 #include "systems/vlasov_solver.h"
+#include <array>
+#include <cmath>
+#include <utility>
 
 using namespace Aperture;
 
@@ -156,6 +159,9 @@ TEST_CASE(
       CHECK(ptc.cell[i] == idx.linear);
       CHECK(check_flag(ptc.flag[i], PtcFlag::secondary));
       CHECK(get_ptc_type(ptc.flag[i]) == unsigned(i % 2));
+      CHECK(ptc.p1[i] == 0);
+      CHECK(ptc.p2[i] == 0);
+      CHECK(ptc.p3[i] == 0);
       auto r = grid_ks_t<Conf>::radius(f.grid.coord(0, pos[0], ptc.x1[i]));
       auto theta = f.grid.coord(1, pos[1], ptc.x2[i]);
       auto jacobian = r * Metric_KS::sqrt_gamma(f.grid.a, r, theta);
@@ -300,4 +306,168 @@ TEST_CASE("An invalid charge cadence is rejected before the first modulo",
   sim_env().params().add("rho_interval", int64_t(0));
   grid_ks_t<Conf> grid;
   CHECK_THROWS_AS(Updater{grid}, std::invalid_argument);
+}
+
+namespace {
+// Integrate the density in du, without a momentum-space Jacobian. Truncating
+// the symmetric distribution here leaves less than e^-40 in the tail.
+struct JuttnerMoments {
+  double gamma = 0, gamma_sq = 0, abs_u = 0, u_sq = 0;
+};
+
+JuttnerMoments
+juttner_reference(double theta) {
+  JuttnerMoments ref;
+  double weight = 0;
+  constexpr int bins = 16384;
+  double du = 40 * (1 + theta) / bins;
+  for (int i = 0; i < bins; ++i) {
+    double u = (i + 0.5) * du, gamma = std::hypot(1., u);
+    double w = std::exp(-(gamma - 1) / theta);
+    weight += w;
+    ref.gamma += w * gamma;
+    ref.gamma_sq += w * gamma * gamma;
+    ref.abs_u += w * u;
+    ref.u_sq += w * u * u;
+  }
+  return {ref.gamma / weight, ref.gamma_sq / weight, ref.abs_u / weight,
+          ref.u_sq / weight};
+}
+
+// Affine in the mesh coordinates, so the exact field at each random birth
+// position is known independently of the pusher's staggered interpolation.
+vec_t<double, 3>
+test_field(double log_r, double th) {
+  return {0.4 + 0.3 * log_r - 0.2 * th, -0.35 + 0.14 * th,
+          -0.2 + 0.27 * log_r + 0.13 * th};
+}
+}  // namespace
+
+TEST_CASE("Thermal KS pairs sample independent field-aligned 1D momenta",
+          "[bh_floor][thermal]") {
+  for (double theta : {0.2, 2.0}) {
+    configure(true);
+    auto& p = sim_env().params();
+    p.add("bh_spin", 0.998);
+    p.add("inj_start_time", 0.);
+    p.add("sigma_threshold", 0.);
+    p.add("inj_density_floor", 1.);
+    p.add("inj_kT_par", theta);
+    p.add("max_ptc_num", int64_t(65536));
+    p.add("inj_pairs_per_cell", int64_t(128));
+    FloorGrid f;
+    auto& b = data<vector_field<Conf>>("B");
+    const auto ext = f.grid.extent();
+    for (int c = 0; c < 3; ++c) {
+      for (auto idx : b[c].indices()) {
+        auto pos = get_pos(idx, ext);
+        b[c][idx] = test_field(f.grid.coord(0, pos[0], c == 0),
+                               f.grid.coord(1, pos[1], c == 1))[c];
+      }
+    }
+    f.injector.update(1., 0);
+    auto& ptc = data<particle_data_t>("particles");
+    const auto n = ptc.number() / 2;
+    REQUIRE(n >= 10000);
+    const auto ref = juttner_reference(theta);
+    std::array<double, 2> sum_u{}, sum_gamma{};
+    double sign_product = 0, abs_covariance = 0;
+    double max_perp = 0, max_norm_error = 0, max_energy_error = 0;
+    using metric = Metric_KS::spatial<double>;
+    const double a = f.grid.a;
+    for (size_t j = 0; j < n; ++j) {
+      auto pos = get_pos(Conf::idx(ptc.cell[2 * j], ext), ext);
+      double log_r = f.grid.coord(0, pos[0], ptc.x1[2 * j]);
+      double th = f.grid.coord(1, pos[1], ptc.x2[2 * j]);
+      double r = std::exp(log_r), s = std::sin(th), c = std::cos(th);
+      auto field = test_field(log_r, th);
+      const double g13 = metric::g_13(a, r, s, c);
+      vec_t<double, 3> lower(
+          metric::g_11(a, r, s, c) * field[0] + g13 * field[2],
+          metric::g_22(a, r, s, c) * field[1],
+          metric::g_33(a, r, s, c) * field[2] + g13 * field[0]);
+      double mag = std::sqrt(field.dot(lower));
+      std::array<double, 2> u;
+      for (int sp = 0; sp < 2; ++sp) {
+        size_t i = 2 * j + sp;
+        vec_t<double, 3> mom(ptc.p1[i], ptc.p2[i], ptc.p3[i]);
+        u[sp] = mom.dot(field) / mag;
+        auto perp = mom - lower * (u[sp] / mag);
+        double p2 = metric::dot_product_l(mom, mom, a, r, s, c);
+        double perp2 = metric::dot_product_l(perp, perp, a, r, s, c);
+        double gamma = std::hypot(1., u[sp]);
+        if (!std::isfinite(p2 + perp2 + ptc.E[i]))
+          FAIL("non-finite KS birth momentum or energy at particle " << i);
+        max_perp = std::max(max_perp, std::sqrt(perp2) / gamma);
+        max_norm_error =
+            std::max(max_norm_error, std::abs(p2 - u[sp] * u[sp]) / (1 + p2));
+        // The local FIDO Lorentz factor is alpha times the stored u^0.
+        double stored_gamma = metric::alpha(a, r, s, c) * ptc.E[i];
+        max_energy_error =
+            std::max(max_energy_error, std::abs(stored_gamma / gamma - 1));
+        sum_u[sp] += u[sp];
+        sum_gamma[sp] += gamma;
+      }
+      sign_product += u[0] * u[1];
+      abs_covariance +=
+          (std::abs(u[0]) - ref.abs_u) * (std::abs(u[1]) - ref.abs_u);
+    }
+    CAPTURE(theta, n, max_perp, max_norm_error, max_energy_error);
+    CHECK(max_perp < 2e-6);
+    CHECK(max_norm_error < 2e-6);
+    CHECK(max_energy_error < 2e-6);
+    // Independent samples for the two species, in both sign and magnitude.
+    CHECK(std::abs(sign_product / n) < 6 * ref.u_sq / std::sqrt(n));
+    CHECK(std::abs(abs_covariance / n) <
+          6 * (ref.u_sq - ref.abs_u * ref.abs_u) / std::sqrt(n));
+    for (int sp = 0; sp < 2; ++sp) {
+      double mean_u = sum_u[sp] / n, mean_gamma = sum_gamma[sp] / n;
+      CAPTURE(sp, mean_u, mean_gamma, ref.gamma);
+      CHECK(std::abs(mean_u) < 6 * std::sqrt(ref.u_sq / n));
+      CHECK(std::abs(mean_gamma - ref.gamma) <
+            6 * std::sqrt((ref.gamma_sq - ref.gamma * ref.gamma) / n));
+    }
+  }
+}
+
+TEST_CASE("Cold KS pairs and the weak-field fallback start at FIDO rest",
+          "[bh_floor][thermal]") {
+  for (auto [temperature, radial_b] :
+       {std::pair{0., 1.}, {0.2, 0.}, {0.2, 0.25e-20}, {0.2, 2e-20}}) {
+    configure(true);
+    auto& p = sim_env().params();
+    p.add("inj_start_time", 0.);
+    p.add("inj_density_floor", 1.);
+    p.add("inj_kT_par", temperature);
+    FloorGrid f;
+    data<vector_field<Conf>>("B")[0].assign(radial_b);
+    f.injector.update(1., 0);
+    auto& ptc = data<particle_data_t>("particles");
+    REQUIRE(ptc.number() > 0);
+    const auto ext = f.grid.extent();
+    bool any_momentum = false;
+    for (size_t i = 0; i < ptc.number(); ++i) {
+      if (temperature > 0 && radial_b >= 2e-20) {
+        any_momentum |= ptc.p1[i] != 0;
+      } else {
+        CHECK(ptc.p1[i] == 0);
+        CHECK(ptc.p2[i] == 0);
+        CHECK(ptc.p3[i] == 0);
+        auto pos = get_pos(Conf::idx(ptc.cell[i], ext), ext);
+        auto r = f.grid.radius(f.grid.coord(0, pos[0], ptc.x1[i]));
+        auto th = f.grid.coord(1, pos[1], ptc.x2[i]);
+        CHECK(ptc.E[i] ==
+              Scalar(1) /
+                  Metric_KS::alpha(f.grid.a, r, math::sin(th), math::cos(th)));
+      }
+    }
+    CHECK(any_momentum == (temperature > 0 && radial_b >= 2e-20));
+  }
+}
+
+TEST_CASE("Negative parallel injection temperature is rejected",
+          "[bh_floor][thermal]") {
+  configure(true);
+  sim_env().params().add("inj_kT_par", -0.2);
+  CHECK_THROWS_AS(FloorGrid{}, std::invalid_argument);
 }

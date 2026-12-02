@@ -19,6 +19,7 @@
 #include "framework/config.h"
 #include "systems/helpers/particle_params.hpp"
 #include "systems/policies/coord_policy_gr_ks_sph.hpp"
+#include <cmath>
 #include <numeric>
 #if defined(HIP_ENABLED)
 #include <hipcub/device/device_scan.hpp>
@@ -33,6 +34,70 @@ using DeviceScan = hipcub::DeviceScan;
 #elif defined(CUDA_ENABLED)
 using DeviceScan = cub::DeviceScan;
 #endif
+
+namespace {
+// Sample exp[-(sqrt(1+u^2)-1)/theta] du with a flat core and a tangent
+// exponential tail. Express both proposal areas in units of the core width.
+struct parallel_juttner {
+  double theta, width, tail_scale, core_probability;
+
+  explicit parallel_juttner(double temperature)
+      : theta(temperature),
+        width(std::sqrt(theta) * std::sqrt(theta + 2)),
+        tail_scale((theta + 1) / (theta + 2)),
+        core_probability(1 / (1 + std::exp(-1.) * tail_scale)) {}
+
+  HD_INLINE double sample(rand_state& rng, double& gamma) const {
+    for (;;) {
+      double u, log_envelope = 0;
+      if (rng_uniform<double>(rng) < core_probability) {
+        u = width * rng_uniform<double>(rng);
+      } else {
+        double v;
+        do {
+          v = rng_uniform<double>(rng);
+        } while (v == 0);
+        double t = -math::log(v);
+        u = width * (1 + tail_scale * t);
+        log_envelope = -1 - t;
+      }
+      // Rationalize gamma-1 so a cold distribution retains its width.
+      gamma = ::hypot(1., u);
+      double kinetic_over_kT = (u / (gamma + 1)) * (u / theta);
+      if (rng_uniform<double>(rng) < math::exp(-kinetic_over_kT - log_envelope))
+        return rng_uniform<double>(rng) < 0.5 ? -u : u;
+    }
+  }
+};
+
+// Interpolate total B on its native Yee faces, then lower and normalize it
+// in the spatial metric at this pair's sampled position.
+template <typename T, typename Field, typename Idx>
+HD_INLINE bool
+magnetic_direction(const Field& b, const Idx& idx, const extent_t<2>& ext,
+                   const vec_t<T, 3>& x, T a, T r, T sth, T cth,
+                   vec_t<T, 3>& direction) {
+  interpolator<bspline<1>, 2> gather;
+  vec_t<T, 3> bv(gather(x, b[0], idx, ext, stagger_t(0b001)),
+                 gather(x, b[1], idx, ext, stagger_t(0b010)),
+                 gather(x, b[2], idx, ext, stagger_t(0b100)));
+  // Scaling before squaring also handles fields near the 1e-20 cutoff on
+  // devices that flush fp32 subnormals to zero.
+  T scale =
+      std::max(math::abs(bv[0]), std::max(math::abs(bv[1]), math::abs(bv[2])));
+  if (scale == 0) return false;
+  bv /= scale;
+  using metric = Metric_KS::spatial<T>;
+  T g13 = metric::g_13(a, r, sth, cth);
+  vec_t<T, 3> lower(metric::g_11(a, r, sth, cth) * bv[0] + g13 * bv[2],
+                    metric::g_22(a, r, sth, cth) * bv[1],
+                    metric::g_33(a, r, sth, cth) * bv[2] + g13 * bv[0]);
+  T norm = math::sqrt(bv.dot(lower));
+  if (!(scale * norm > T(1e-20))) return false;
+  direction = lower / norm;
+  return true;
+}
+}  // namespace
 
 template <typename Conf>
 void
@@ -63,6 +128,9 @@ bh_injector<Conf>::init() {
   params.get_value("inj_rate", m_inj_rate);
   params.get_value("inj_prob", m_inj_prob);
   params.get_value("inj_pairs_per_cell", m_pairs_per_cell);
+  params.get_value("inj_kT_par", m_kT_par);
+  if (!(m_kT_par >= 0) || !std::isfinite(m_kT_par))
+    throw std::invalid_argument("inj_kT_par must be finite and nonnegative");
   params.get_value("tracked_fraction", m_tracked_fraction);
   if (!(m_inj_prob > 0 && m_inj_prob <= 1) || m_pairs_per_cell < 1)
     throw std::invalid_argument(
@@ -207,11 +275,12 @@ bh_injector<Conf>::update(double dt, uint32_t step) {
                       cells, count);
   if (!cells) return;
   auto tracked = m_tracked_fraction;
+  const parallel_juttner thermal(m_kT_par);
   auto log_r_max = math::log(r_max);
   uint64_t rank_prefix = uint64_t(sim_env().get_rank()) << 32;
   policy::launch(
       [=] LAMBDA(auto particles, auto counts, auto offsets, auto delta,
-                 auto injected, auto states, auto ids) {
+                 auto injected, auto states, auto ids, auto b) {
         auto& grid = policy::grid();
         auto ext = grid.extent();
         rng_t<typename policy::exec_tag> rng(states);
@@ -240,20 +309,34 @@ bh_injector<Conf>::update(double dt, uint32_t step) {
             auto sth = math::sin(th), cth = math::cos(th);
             auto weight = (delta[idx] / (group / 2)) * r *
                           Metric_KS::sqrt_gamma(a, r, sth, cth);
-            // Cold in the local FIDO frame: covariant u_i = 0, u^0 = 1/alpha.
-            auto u0 = value_t(1) / Metric_KS::alpha(a, r, sth, cth);
+            // The KS pusher and moments use coordinate u^0 = gamma_FIDO/alpha.
+            auto inv_alpha = value_t(1) / Metric_KS::alpha(a, r, sth, cth);
             auto phi = rng.template uniform<value_t>();
             auto flag = flag_or(PtcFlag::secondary);
             if (tracked > 0 && rng.template uniform<value_t>() < tracked)
               set_flag(flag, PtcFlag::tracked);
+            vec_t<value_t, 3> direction;
+            bool aligned =
+                thermal.theta > 0 &&
+                magnetic_direction(b, idx, ext, vec_t<value_t, 3>(x1, x2, phi),
+                                   a, r, sth, cth, direction);
             for (int sp = 0; sp < 2; ++sp) {
               auto i = begin + j + sp;
               particles.cell[i] = idx.linear;
               particles.x1[i] = x1;
               particles.x2[i] = x2;
               particles.x3[i] = phi;
-              particles.p1[i] = particles.p2[i] = particles.p3[i] = 0;
-              particles.E[i] = u0;
+              if (aligned) {
+                double gamma;
+                double u = thermal.sample(rng.m_local_state, gamma);
+                particles.p1[i] = u * direction[0];
+                particles.p2[i] = u * direction[1];
+                particles.p3[i] = u * direction[2];
+                particles.E[i] = gamma * inv_alpha;
+              } else {
+                particles.p1[i] = particles.p2[i] = particles.p3[i] = 0;
+                particles.E[i] = inv_alpha;
+              }
               particles.weight[i] = weight;
               particles.aux1[i] = 0;
 #ifdef PARA_PERP
@@ -269,7 +352,7 @@ bh_injector<Conf>::update(double dt, uint32_t step) {
         });
       },
       ptc, m_num_per_cell, m_cum_num_per_cell, m_delta_n_per_cell,
-      pair_injected, m_rng_states, ptc->ptc_id());
+      pair_injected, m_rng_states, ptc->ptc_id(), B);
   ptc->add_num(cells * group);
 }
 

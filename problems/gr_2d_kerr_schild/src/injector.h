@@ -49,6 +49,7 @@ class bh_injector : public system_t {
   value_t m_r_min_factor = 1.02, m_r_max = 3.5;
   value_t m_inj_thr = 0, m_sigma_thr = 20, m_density_floor = 0;
   value_t m_inj_rate = 0, m_inj_prob = 1, m_tracked_fraction = 0;
+  double m_kT_par = 0;  // k_B T_parallel / (m_e c^2)
   int m_pairs_per_cell = 1;
   uint32_t m_rho_interval = 1;
   value_t m_e, m_theta_lo, m_theta_hi;

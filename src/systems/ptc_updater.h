@@ -85,6 +85,7 @@ class ptc_updater : public system_t {
 
   // This is a temporary array for filtering the current
   typename Conf::multi_array_t m_tmpj;
+  std::vector<typename Conf::multi_array_t> m_filter_scratch;
 
   // Parameters for this module
   uint32_t m_num_species = 2;

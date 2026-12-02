@@ -109,7 +109,7 @@ movement2d(value_t sx0, value_t sx1, value_t sy0, value_t sy1) {
 // #endif
 // }
 
-template <int Dim, typename spline_t>
+template <int Dim, typename spline_t, bool SkipZero = false>
 struct deposit_t {
   template <typename value_t, typename ContextType, typename JFieldType,
             typename RhoFieldType, typename RhoTotalFieldType, typename idx_t>
@@ -164,8 +164,8 @@ struct deposit_t<1, spline_t> {
   }
 };
 
-template <typename spline_t>
-struct deposit_t<2, spline_t> {
+template <typename spline_t, bool SkipZero>
+struct deposit_t<2, spline_t, SkipZero> {
   template <typename value_t, typename ContextType, typename JFieldType,
             typename RhoFieldType, typename RhoTotalFieldType, typename idx_t>
   HOST_DEVICE void operator()(ContextType &context, JFieldType &J,
@@ -195,15 +195,16 @@ struct deposit_t<2, spline_t> {
         auto offset = offset_y.inc_x(i);
         // auto pos = get_pos(offset, ext);
         djx += movement2d(sy0, sy1, sx0, sx1);
-        // if (math::abs(djx) > TINY) {
-        atomic_add(&J[0][offset], -context.weight * djx / dt);
-        // }
+        // The cumulative linear stencil frequently cancels exactly. Retain
+        // every nonzero contribution, including a rounded endpoint residual.
+        if (!SkipZero || djx != value_t(0))
+          atomic_add(&J[0][offset], -context.weight * djx / dt);
         // printf("---- (%d, %d) J0 deposited is %f\n", i, j, -context.weight * djx / dt);
 
         // j2 is movement in x2
         djy[i - i_0] += movement2d(sx0, sx1, sy0, sy1);
-        // if (math::abs(djy[i - i_0]) > TINY) {
-        atomic_add(&J[1][offset], -context.weight * djy[i - i_0] / dt);
+        if (!SkipZero || djy[i - i_0] != value_t(0))
+          atomic_add(&J[1][offset], -context.weight * djy[i - i_0] / dt);
         // printf("---- (%d, %d) J1 deposited is %f\n", i, j, -context.weight * djy[i - i_0] / dt);
         // }
 
@@ -217,12 +218,11 @@ struct deposit_t<2, spline_t> {
 
         // rho is deposited at the final position
         if (deposit_rho) {
-          // if (math::abs(sx1 * sy1) > TINY) {
-          atomic_add(&Rho[context.sp][offset], context.weight * sx1 * sy1);
-          atomic_add(&rho_total[offset], context.weight * sx1 * sy1);
-          // printf("---- (%d, %d) rho deposit is %f\n", i,  j, context.weight * sx1 * sy1);
-          // printf("coord is (%d, %d)\n", pos[0], pos[1]);
-          // }
+          const value_t density = context.weight * sx1 * sy1;
+          if (!SkipZero || density != value_t(0)) {
+            atomic_add(&Rho[context.sp][offset], density);
+            atomic_add(&rho_total[offset], density);
+          }
         }
       }
     }

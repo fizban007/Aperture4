@@ -453,7 +453,14 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
 
           if (!check_flag(context.flag, PtcFlag::ignore_current) &&
               !check_flag(context.flag, PtcFlag::test_particle)) {
-            deposit_t<Conf::dim, typename Conf::spline_t> deposit{};
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__)
+            constexpr bool skip_zero =
+                Conf::dim == 2 && Conf::interp_order == 1 &&
+                std::is_same_v<CoordPolicy<Conf>, coord_policy_gr_ks_sph<Conf>>;
+#else
+            constexpr bool skip_zero = false;
+#endif
+            deposit_t<Conf::dim, typename Conf::spline_t, skip_zero> deposit{};
             deposit(context, J, Rho, rho_total, idx, ext, dt, deposit_rho);
           }
 
@@ -766,6 +773,45 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::filter_current(
   int batch = (min_guard >= 3) ? 2 : 1;
 
   auto fields = deposited_fields(filter_rho);
+  if constexpr (Conf::dim == 2 &&
+                std::is_same_v<CoordPolicy<Conf>, coord_policy_gr_ks_sph<Conf>>) {
+    const int count = filter_rho ? 4 + Rho.size() : 3;
+    using exec_tag = typename ExecPolicy<Conf>::exec_tag;
+    using planes_t = typename CoordPolicy<Conf>::filter_planes;
+    planes_t ports{};
+    std::array<typename Conf::multi_array_t*, planes_t::capacity> original{};
+    while (m_filter_scratch.size() < count)
+      m_filter_scratch.emplace_back(m_grid.extent(), ExecPolicy<Conf>::tmp_mem_type());
+    for (int c = 0; c < count; ++c) {
+      if (c < 3) {
+        original[c] = &(*J)[c];
+        ports.stagger[c] = J->stagger(c);
+      } else {
+        auto& field = c == 3 ? *rho_total : *Rho[c - 4];
+        original[c] = &field[0];
+        ports.stagger[c] = field.stagger();
+      }
+      ports.src[c] = adapt(exec_tag{}, *original[c]);
+      ports.dst[c] = adapt(exec_tag{}, m_filter_scratch[c]);
+    }
+
+    typename domain_comm<Conf, ExecPolicy>::guard_fields scratch_guards(
+        m_filter_scratch[0], m_grid);
+    for (int c = 1; c < count; ++c) scratch_guards.append(m_filter_scratch[c]);
+    for (int pass = 1; pass <= num_times; ++pass) {
+      const bool exchange = pass % batch == 0 || pass == num_times;
+      m_coord_policy->template filter_current_pass<ExecPolicy<Conf>>(
+          ports, count, m_tmpj, is_boundary, exchange ? 0 : 1);
+      if (m_comm && exchange)
+        m_comm->send_guard_cells_on_stream(pass % 2 ? scratch_guards : fields);
+      for (int c = 0; c < count; ++c) std::swap(ports.src[c], ports.dst[c]);
+    }
+    // Keep the public field allocations (and all cached pointers) stable.
+    if (num_times % 2)
+      for (int c = 0; c < count; ++c)
+        original[c]->copy_from_on_stream(m_filter_scratch[c]);
+    return;
+  }
   for (int i = 0; i < num_times; i++) {
     bool do_exchange = ((i + 1) % batch == 0) || (i == num_times - 1);
     int extend = do_exchange ? 0 : 1;

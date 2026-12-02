@@ -1,6 +1,7 @@
 #include "catch2/catch_test_macros.hpp"
 #include "framework/config.h"
 #include "systems/field_solver_gr_ks_mod.h"
+#include "systems/helpers/ptc_update_helper.hpp"
 #include "systems/ptc_updater.h"
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #include "systems/policies/exec_policy_gpu.hpp"
@@ -99,6 +100,58 @@ reference_aux(vector_field<Conf>& result, vector_field<Conf>& primary,
       },
       result, primary, dual);
 }
+// Dyadic inputs make every current and density addition exactly representable.
+template <bool SkipZero, typename T>
+void deposit_test_wave(buffer<T>& result, bool density, bool tiny) {
+  Policy::launch([density, tiny] LAMBDA(auto out) {
+    auto ext = extent(8, 8);
+    ndptr<T, 2> j[] = {out, out + 64, out + 128};
+    ndptr<T, 2> species[] = {out + 192, out + 256};
+    ndptr<T, 2> total(out + 320);
+    Policy::loop(0, tiny ? 1 : 137, [&] LAMBDA(int n) {
+      // Two full waves and a tail, with holes, mixed vertices/species, and
+      // three different extents of the crossing stencil in each direction.
+      if (n % 11 == 2) return;
+      ptc_context<2, int32_t, uint32_t, T> p;
+      p.x = {T(0.25), T(0.75), T(0)};
+      p.new_x = {T(0.5), T(0.25), T(0)};
+      p.dc = {n % 7 == 0 ? -1 : int(n % 13 == 0),
+              n % 5 == 0 ? 1 : -int(n % 17 == 0)};
+      if (tiny) {
+        // A single particle leaves only one ulp of radial displacement.
+        p.dc = {0, 0};
+        p.new_x = p.x;
+        p.new_x[0] += std::numeric_limits<T>::epsilon() / T(4);
+      }
+      p.sp = n < 64 ? n % 2 : (n / 3) % 2;
+      p.weight = p.sp ? T(-2) : T(1);
+      const auto idx = Conf::idx_t(index_t<2>(2 + (n % 9 == 0), 3), ext);
+      deposit_t<2, bspline<1>, SkipZero>{}(p, j, species, total, idx, ext,
+                                        T(0.125), density);
+    });
+  }, result);
+}
+
+template <typename T>
+void check_deposit_wave() {
+  buffer<T> optimized(6 * 64, Policy::data_mem_type());
+  buffer<T> scalar(6 * 64, Policy::data_mem_type());
+  for (bool density : {false, true}) {
+    for (bool tiny : {false, true}) {
+      optimized.assign(T(0));
+      scalar.assign(T(0));
+      deposit_test_wave<true>(optimized, density, tiny);
+      deposit_test_wave<false>(scalar, density, tiny);
+      Policy::sync_stream();
+      optimized.copy_to_host();
+      scalar.copy_to_host();
+      for (size_t i = 0; i < optimized.size(); ++i) {
+        CAPTURE(density, tiny, i);
+        CHECK(optimized[i] == scalar[i]);
+      }
+    }
+  }
+}
 }  // namespace
 
 TEST_CASE("Cached KS fields agree with direct metric at both axes and guards",
@@ -174,6 +227,12 @@ TEST_CASE("Cached KS fields agree with direct metric at both axes and guards",
       CHECK(worst <= 8 * std::numeric_limits<Scalar>::epsilon());
     }
   }
+}
+
+TEST_CASE("KS deposit preserves all nonzero currents and densities",
+          "[gr2d][ks_deposit]") {
+  check_deposit_wave<float>();
+  check_deposit_wave<double>();
 }
 
 TEST_CASE("Second KS gather matches the original in each half cell",

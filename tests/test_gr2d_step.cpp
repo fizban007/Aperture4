@@ -142,7 +142,8 @@ TEST_CASE("2D KS midpoint agrees with fixed five and an fp64 trajectory",
     }
     CAPTURE(r, theta, photon, sum, max_sweeps, err, fixed_err, mismatch);
     CHECK(u[2] == momentum[2]);
-    CHECK(err < 2.e-5);
+    if (photon) CHECK(err < 2.e-5);
+    else CHECK(err <= 1.e-6);
     CHECK(mismatch < 5.e-6);
     if (r == 12) CHECK(sum <= 96 * (photon ? 3 : 2));
     if (theta == 0.01f) CHECK(max_sweeps == 5);

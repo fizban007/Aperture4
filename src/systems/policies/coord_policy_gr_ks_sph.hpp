@@ -25,7 +25,7 @@
 #include "data/fields.h"
 #include "framework/environment.h"
 #include "systems/grid_ks.h"
-#include "systems/helpers/filter_field.hpp"
+#include "systems/helpers/filter_ks_2d.hpp"
 #include "systems/helpers/ptc_update_helper.hpp"
 #include "systems/physics/geodesic_ks.hpp"
 #include "systems/physics/gr_pusher_ks.hpp"
@@ -312,6 +312,13 @@ class coord_policy_gr_ks_sph {
                     int extend = 0) const {
     filter_field_component<ExecPolicy>(field.at(0), tmp, m_grid.m_Ad[2],
                                        is_boundary, field.stagger(), extend);
+  }
+
+  using filter_planes = ks_filter_planes<Conf>;
+  template <typename ExecPolicy>
+  void filter_current_pass(filter_planes ports, int count, typename Conf::multi_array_t& carry,
+                           const vec_t<bool, 4>& boundary, int extend) const {
+    filter_ks_batch(ExecPolicy{}, ports, count, carry, m_grid, boundary, extend);
   }
 
   // Delete particles (or photons) sitting inside the half-cell-wide buffer

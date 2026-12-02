@@ -87,6 +87,9 @@ void
 compare_filter(const grid_ks_t<C>& grid, Comm<C>& comm, int guards) {
   using Updater = ptc_updater<C, exec_policy_dynamic, coord_policy_gr_ks_sph>;
   auto& env = sim_env();
+  // Exercise the runtime component count as well as J-only and pair plasma.
+  const bool has_ions = guards == 3 && comm.size() == 8;
+  env.params().add("num_species", int64_t(has_ions ? 3 : 2));
   auto updater = env.register_system<Updater>(grid, &comm);
   auto photons = env.register_data<photon_data_t>("photons", 64,
                                                   Policy<C>::data_mem_type());
@@ -98,7 +101,9 @@ compare_filter(const grid_ks_t<C>& grid, Comm<C>& comm, int guards) {
   vector_field<C> ref_j(grid, j->stagger_vec(), Policy<C>::data_mem_type());
   std::vector<scalar_field<C>*> rho;
   std::vector<std::unique_ptr<scalar_field<C>>> ref_rho;
-  for (auto name : {"Rho_total", "Rho_e", "Rho_p"}) {
+  std::vector<std::string> names{"Rho_total", "Rho_e", "Rho_p"};
+  if (has_ions) names.push_back("Rho_i");
+  for (const auto& name : names) {
     scalar_field<C>* r;
     env.get_data(name, &r);
     rho.push_back(r);
@@ -112,7 +117,9 @@ compare_filter(const grid_ks_t<C>& grid, Comm<C>& comm, int guards) {
     boundary[i] = comm.domain_info().is_boundary[i];
   coord_policy_gr_ks_sph<C> policy(grid);
   // Exercise successive inactive and active rho steps with the same scratch.
-  for (int step : {1, 2}) {
+  for (int step : {1, 2, 3, 4}) {
+    const int passes = step <= 2 ? 5 : 2;
+    const bool filter_rho = step % 2 == 0;
     for (int c = 0; c < 3; ++c) {
       seed<C>((*j)[c], c, comm.rank());
       seed<C>(ref_j[c], c, comm.rank());
@@ -121,19 +128,19 @@ compare_filter(const grid_ks_t<C>& grid, Comm<C>& comm, int guards) {
       seed<C>((*rho[c])[0], c + 3, comm.rank());
       seed<C>((*ref_rho[c])[0], c + 3, comm.rank());
     }
-    updater->filter_current(5, step);
+    updater->filter_current(passes, step);
     Policy<C>::sync_stream();
-    for (int i = 0; i < 5; ++i) {
-      const bool exchange = guards == 2 || i % 2 == 1 || i == 4;
+    for (int i = 0; i < passes; ++i) {
+      const bool exchange = guards == 2 || i % 2 == 1 || i + 1 == passes;
       policy.template filter_field<Policy<C>>(ref_j, tmp, boundary, !exchange);
-      if (step == 2)
+      if (filter_rho)
         for (auto& r : ref_rho)
           policy.template filter_field<Policy<C>>(*r, tmp, boundary, !exchange);
       if (exchange) {
         Policy<C>::sync_stream();
         for (int c = 0; c < 3; ++c)
           scalar_exchange<C>(ref_j[c], grid, comm.domain_info(), false);
-        if (step == 2)
+        if (filter_rho)
           for (auto& r : ref_rho)
             scalar_exchange<C>((*r)[0], grid, comm.domain_info(), false);
       }

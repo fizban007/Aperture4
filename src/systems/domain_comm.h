@@ -69,6 +69,12 @@ class domain_comm : public system_t {
       for (int c = 0; c < N; ++c) append_array(f[c]);
     }
 
+    void append(multi_array_t& a) {
+      if (a.extent() != grid.extent())
+        throw std::invalid_argument("Incompatible guard array extent");
+      append_array(a);
+    }
+
    private:
     friend class domain_comm;
     const typename Conf::grid_t& grid;

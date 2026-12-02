@@ -31,6 +31,15 @@
 
 namespace Aperture {
 
+#if defined(__HIPCC__)
+void filter_ks_batch(exec_policy_gpu<Config<2>> exec, ks_filter_planes<Config<2>> ports,
+                     int count, Config<2>::multi_array_t& carry,
+                     const grid_ks_t<Config<2>>& grid, const vec_t<bool, 4>& boundary,
+                     int extend) {
+  filter_ks_batch<decltype(exec)>(exec, ports, count, carry, grid, boundary, extend);
+}
+#endif
+
 template class ptc_updater<Config<1>, exec_policy_gpu, coord_policy_cartesian>;
 template class ptc_updater<Config<2>, exec_policy_gpu, coord_policy_cartesian>;
 template class ptc_updater<Config<3>, exec_policy_gpu, coord_policy_cartesian>;

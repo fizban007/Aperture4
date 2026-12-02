@@ -54,34 +54,34 @@ damping_boundary(vector_field<Conf>& e, vector_field<Conf>& b,
                  bool damp_to_background = true) {
   typedef typename Conf::idx_t idx_t;
   typedef typename Conf::value_t value_t;
-  // kernel_launch(
+  if (damping_length <= 1) return;
   ExecPolicy<Conf>::launch(
       [damping_length, damping_coef, damp_to_background] LAMBDA(
           auto e, auto e0, auto b, auto b0) {
         auto& grid = ExecPolicy<Conf>::grid();
         auto ext = grid.extent();
-        // for (auto n1 : grid_stride_range(0, grid.dims[1])) {
-        ExecPolicy<Conf>::loop(0, grid.dims[1], [&] LAMBDA(auto n1) {
-          for (int i = 0; i < damping_length - 1; i++) {
-            int n0 = grid.dims[0] - damping_length + i;
-            auto idx = idx_t(index_t<2>(n0, n1), ext);
-            value_t lambda =
-                1.0f - damping_coef * cube((value_t)i / (damping_length - 1));
-            if (damp_to_background) {
-              e[0][idx] *= lambda;
-              e[1][idx] *= lambda;
-              e[2][idx] *= lambda;
-              b[0][idx] *= lambda;
-              b[1][idx] *= lambda;
-              b[2][idx] *= lambda;
-            } else {
-              e[0][idx] = lambda * (e[0][idx] + e0[0][idx]) - e0[0][idx];
-              e[1][idx] = lambda * (e[1][idx] + e0[1][idx]) - e0[1][idx];
-              e[2][idx] = lambda * (e[2][idx] + e0[2][idx]) - e0[2][idx];
-              b[0][idx] = lambda * (b[0][idx] + b0[0][idx]) - b0[0][idx];
-              b[1][idx] = lambda * (b[1][idx] + b0[1][idx]) - b0[1][idx];
-              b[2][idx] = lambda * (b[2][idx] + b0[2][idx]) - b0[2][idx];
-            }
+        const int width = damping_length - 1;
+        ExecPolicy<Conf>::loop(size_t(0), size_t(width) * grid.dims[1], [&] LAMBDA(auto n) {
+          const int i = n % width;
+          const int n1 = n / width;
+          int n0 = grid.dims[0] - damping_length + i;
+          auto idx = idx_t(index_t<2>(n0, n1), ext);
+          value_t lambda =
+              1.0f - damping_coef * cube((value_t)i / (damping_length - 1));
+          if (damp_to_background) {
+            e[0][idx] *= lambda;
+            e[1][idx] *= lambda;
+            e[2][idx] *= lambda;
+            b[0][idx] *= lambda;
+            b[1][idx] *= lambda;
+            b[2][idx] *= lambda;
+          } else {
+            e[0][idx] = lambda * (e[0][idx] + e0[0][idx]) - e0[0][idx];
+            e[1][idx] = lambda * (e[1][idx] + e0[1][idx]) - e0[1][idx];
+            e[2][idx] = lambda * (e[2][idx] + e0[2][idx]) - e0[2][idx];
+            b[0][idx] = lambda * (b[0][idx] + b0[0][idx]) - b0[0][idx];
+            b[1][idx] = lambda * (b[1][idx] + b0[1][idx]) - b0[1][idx];
+            b[2][idx] = lambda * (b[2][idx] + b0[2][idx]) - b0[2][idx];
           }
         });
       },
@@ -161,6 +161,28 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::init() {
   sim_env().params().get_value("damp_to_background", m_damp_to_background);
 
   auto type = ExecPolicy<Conf>::data_mem_type();
+  if constexpr (Conf::dim == 2) {
+    m_radius.set_memtype(ExecPolicy<Conf>::tmp_mem_type());
+    m_polar.set_memtype(ExecPolicy<Conf>::tmp_mem_type());
+    m_radius.resize(this->m_grid.dims[0]);
+    m_polar.resize(this->m_grid.dims[1]);
+    ExecPolicy<Conf>::launch([] LAMBDA(auto radius, auto polar) {
+      const auto& grid = ExecPolicy<Conf>::grid();
+      ExecPolicy<Conf>::loop(0, grid.dims[0], [&] LAMBDA(int i) {
+        auto c = grid.coord(0, i, false), s = grid.coord(0, i, true);
+        auto h = 0.5f * grid.delta[0];
+        radius[i] = {grid_ks_t<Conf>::radius(c), grid_ks_t<Conf>::radius(s),
+                     grid_ks_t<Conf>::radius(c - h), grid_ks_t<Conf>::radius(c + h),
+                     grid_ks_t<Conf>::radius(s - h), grid_ks_t<Conf>::radius(s + h)};
+      });
+      ExecPolicy<Conf>::loop(0, grid.dims[1], [&] LAMBDA(int j) {
+        auto c = grid_ks_t<Conf>::theta(grid.coord(1, j, false));
+        auto s = grid_ks_t<Conf>::theta(grid.coord(1, j, true));
+        polar[j] = {math::sin(c), math::cos(c), math::sin(s), math::cos(s)};
+      });
+    }, m_radius, m_polar);
+  }
+
   m_dD_dt = std::make_unique<vector_field<Conf>>(
       this->m_grid, field_type::edge_centered, type);
   m_dB_dt = std::make_unique<vector_field<Conf>>(
@@ -173,12 +195,8 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::init() {
 
   m_tmpdD_dt = std::make_unique<vector_field<Conf>>(
       this->m_grid, field_type::edge_centered, type);
-  m_dD_dt_prev3 = std::make_unique<vector_field<Conf>>(
-      this->m_grid, field_type::edge_centered, type);
 
   m_tmpdB_dt = std::make_unique<vector_field<Conf>>(
-      this->m_grid, field_type::face_centered, type);
-  m_dB_dt_prev3 = std::make_unique<vector_field<Conf>>(
       this->m_grid, field_type::face_centered, type);
 
   // m_auxE = std::make_unique<vector_field<Conf>>(
@@ -218,28 +236,24 @@ void
 field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_E(
     const vector_field<Conf>& B, const vector_field<Conf>& D) {
   auto a = m_a;
-  m_auxE->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   using value_t = typename Conf::value_t;
 
   if constexpr (Conf::dim == 2) {  // 2D implementation
     ExecPolicy<Conf>::launch(
-        [a] LAMBDA(auto B, auto D, auto auxE, auto grid_ptrs) {
+        [a] LAMBDA(auto B, auto D, auto auxE, auto radius, auto polar) {
           auto& grid = ExecPolicy<Conf>::grid();
           auto ext = grid.extent();
 
           ExecPolicy<Conf>::loop(
               Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
                 auto pos = get_pos(idx, ext);
-                // if (grid.is_in_bound(pos)) {
                 if (pos[0] > 0 && pos[0] < grid.dims[0] - 1) {
-                  value_t r =
-                      grid_ks_t<Conf>::radius(grid.coord(0, pos[0], false));
-                  value_t r_plus = grid_ks_t<Conf>::radius(
-                      grid.coord(0, pos[0], false) + 0.5f * grid.delta[0]);
-                  value_t r_minus = grid_ks_t<Conf>::radius(
-                      grid.coord(0, pos[0], false) - 0.5f * grid.delta[0]);
-                  value_t th =
-                      grid_ks_t<Conf>::theta(grid.coord(1, pos[1], true));
+                  const auto& angles = polar[pos[1]];
+                  value_t sth = angles.sin_stagger, cth = angles.cos_stagger;
+                  value_t r = radius[pos[0]].center;
+                  value_t r_plus = radius[pos[0]].center_hi;
+                  value_t r_minus = radius[pos[0]].center_lo;
+                  const value_t th = grid_ks_t<Conf>::theta(grid.coord(1, pos[1], true));
                   value_t w_minus;
                   value_t w_plus;
                   value_t g13_minus;
@@ -252,15 +266,15 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_E(
                   if (math::abs(th) < 0.1f * grid.delta[1] ||
                       math::abs(th - M_PI) < 0.1f * grid.delta[1]) {
                     auxE[0][idx] = r * grid.delta[0] *
-                                   Metric_KS::ag_11(a, r, th) * D[0][idx];
+                                   Metric_KS::ag_11(a, r, sth, cth) * D[0][idx];
                   } else {
-                    w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, th);
-                    w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, th);
-                    g13_minus = Metric_KS::g_13(a, r_minus, th);
-                    g13_plus = Metric_KS::g_13(a, r_plus, th);
+                    w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, sth, cth);
+                    w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, sth, cth);
+                    g13_minus = Metric_KS::g_13(a, r_minus, sth, cth);
+                    g13_plus = Metric_KS::g_13(a, r_plus, sth, cth);
                     auxE[0][idx] = r * grid.delta[0] *
-                                   Metric_KS::alpha(a, r, th) *
-                                   (Metric_KS::g_11(a, r, th) * (D[0][idx]) +
+                                   Metric_KS::alpha(a, r, sth, cth) *
+                                   (Metric_KS::g_11(a, r, sth, cth) * (D[0][idx]) +
                                     ((w_minus * g13_minus * D[2][idx] +
                                       w_plus * g13_plus * D[2][idx.inc_x()]) /
                                      (w_minus + w_plus)));
@@ -268,44 +282,44 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_E(
 
                   r_plus = r;
                   r = r_minus;
-                  r_minus = grid_ks_t<Conf>::radius(
-                      grid.coord(0, pos[0], true) - 0.5f * grid.delta[0]);
-                  th = grid_ks_t<Conf>::theta(grid.coord(1, pos[1], false));
+                  r_minus = radius[pos[0]].stagger_lo;
 
                   // E_2 = alpha D_2          - sqrt(gam) beta^1 B^3
                   //     = alpha gamma_22 D^2 - sqrt(gam) beta^1 B^3
-                  w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, th);
-                  w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, th);
-                  gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, th);
-                  gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, th);
+                  sth = angles.sin_center;
+                  cth = angles.cos_center;
+                  w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, sth, cth);
+                  w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, sth, cth);
+                  gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, sth, cth);
+                  gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, sth, cth);
                   auxE[1][idx] = grid.delta[1] *
-                                 (Metric_KS::alpha(a, r, th) *
-                                      Metric_KS::g_22(a, r, th) * (D[1][idx]) -
+                                 (Metric_KS::alpha(a, r, sth, cth) *
+                                      Metric_KS::g_22(a, r, sth, cth) * (D[1][idx]) -
                                   ((w_minus * gb1_minus * B[2][idx.dec_x()] +
                                     w_plus * gb1_plus * B[2][idx]) /
                                    (w_minus + w_plus)));
 
-                  th = grid_ks_t<Conf>::theta(grid.coord(1, pos[1], true));
-
-                  w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, th);
-                  w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, th);
-                  gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, th);
-                  gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, th);
-                  g13_minus = Metric_KS::g_13(a, r_minus, th);
-                  g13_plus = Metric_KS::g_13(a, r_plus, th);
+                  sth = angles.sin_stagger;
+                  cth = angles.cos_stagger;
+                  w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, sth, cth);
+                  w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, sth, cth);
+                  gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, sth, cth);
+                  gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, sth, cth);
+                  g13_minus = Metric_KS::g_13(a, r_minus, sth, cth);
+                  g13_plus = Metric_KS::g_13(a, r_plus, sth, cth);
                   // E_3 = alpha D_3                   + sqrt(gam) beta^1 B^2
                   //     = alpha (g_33 D^3 + g_31 D^1) + sqrt(gam) beta^1 B^2
                   // Handle coordinate axis
                   if (math::abs(th) < 0.1f * grid.delta[1] ||
                       math::abs(th - M_PI) < 0.1f * grid.delta[1]) {
-                    auxE[2][idx] = Metric_KS::alpha(a, r, th) *
+                    auxE[2][idx] = Metric_KS::alpha(a, r, sth, cth) *
                                    ((w_minus * g13_minus * D[0][idx.dec_x()] +
                                      w_plus * g13_plus * D[0][idx]) /
                                     (w_minus + w_plus));
                   } else {
                     auxE[2][idx] =
-                        Metric_KS::alpha(a, r, th) *
-                            (Metric_KS::g_33(a, r, th) * (D[2][idx]) +
+                        Metric_KS::alpha(a, r, sth, cth) *
+                            (Metric_KS::g_33(a, r, sth, cth) * (D[2][idx]) +
                              ((w_minus * g13_minus * D[0][idx.dec_x()] +
                                w_plus * g13_plus * D[0][idx]) /
                               (w_minus + w_plus))) +
@@ -313,11 +327,14 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_E(
                           w_plus * gb1_plus * B[1][idx]) /
                          (w_minus + w_plus));
                   }
+                } else {
+                  for (int c = 0; c < 3; ++c) auxE[c][idx] = 0;
                 }
               });
         },
-        B, D, *(m_auxE), m_ks_grid.get_grid_ptrs());
+        B, D, *(m_auxE), m_radius, m_polar);
   } else if constexpr (Conf::dim == 3) {  // 3D implementation
+    m_auxE->init_dev(typename ExecPolicy<Conf>::exec_tag{});
     ExecPolicy<Conf>::launch(
         [a] LAMBDA(auto B, auto D, auto auxE, auto grid_ptrs) {
           auto& grid = ExecPolicy<Conf>::grid();
@@ -430,52 +447,49 @@ void
 field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_H(
     const vector_field<Conf>& B, const vector_field<Conf>& D) {
   auto a = m_a;
-  m_auxH->init_dev(typename ExecPolicy<Conf>::exec_tag{});
 
   if constexpr (Conf::dim == 2) {  // 2D implementation
     ExecPolicy<Conf>::launch(
-        [a] LAMBDA(auto B, auto D, auto auxH, auto grid_ptrs) {
+        [a] LAMBDA(auto B, auto D, auto auxH, auto radius, auto polar) {
           auto& grid = ExecPolicy<Conf>::grid();
           auto ext = grid.extent();
 
           ExecPolicy<Conf>::loop(
               Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
                 auto pos = get_pos(idx, ext);
-                // if (grid.is_in_bound(pos)) {
                 if (pos[0] > 0 && pos[0] < grid.dims[0] - 1) {
-                  value_t r =
-                      grid_ks_t<Conf>::radius(grid.coord(0, pos[0], true));
-                  value_t r_plus = grid_ks_t<Conf>::radius(
-                      grid.coord(0, pos[0], true) + 0.5f * grid.delta[0]);
-                  value_t r_minus = grid_ks_t<Conf>::radius(
-                      grid.coord(0, pos[0], true) - 0.5f * grid.delta[0]);
-                  value_t th =
-                      grid_ks_t<Conf>::theta(grid.coord(1, pos[1], false));
-                  value_t w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, th);
-                  value_t w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, th);
-                  value_t g13_minus = Metric_KS::g_13(a, r_minus, th);
-                  value_t g13_plus = Metric_KS::g_13(a, r_plus, th);
-                  value_t gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, th);
-                  value_t gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, th);
+                  const auto& angles = polar[pos[1]];
+                  value_t sth = angles.sin_center, cth = angles.cos_center;
+                  value_t r = radius[pos[0]].stagger;
+                  value_t r_plus = radius[pos[0]].stagger_hi;
+                  value_t r_minus = radius[pos[0]].stagger_lo;
+
+                  value_t w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, sth, cth);
+                  value_t w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, sth, cth);
+                  value_t g13_minus = Metric_KS::g_13(a, r_minus, sth, cth);
+                  value_t g13_plus = Metric_KS::g_13(a, r_plus, sth, cth);
+                  value_t gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, sth, cth);
+                  value_t gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, sth, cth);
 
                   // H_1 = alpha B_1 = alpha (gamma_11 B^1 + gamma_13 B^3)
                   auxH[0][idx] = r * grid.delta[0] *
-                                 Metric_KS::alpha(a, r, th) *
-                                 (Metric_KS::g_11(a, r, th) * (B[0][idx]) +
+                                 Metric_KS::alpha(a, r, sth, cth) *
+                                 (Metric_KS::g_11(a, r, sth, cth) * (B[0][idx]) +
                                   ((w_minus * g13_minus * B[2][idx.dec_x()] +
                                     w_plus * g13_plus * B[2][idx]) /
                                    (w_minus + w_plus)));
 
                   r_minus = r;
                   r = r_plus;
-                  r_plus = grid_ks_t<Conf>::radius(
-                      grid.coord(0, pos[0], false) + 0.5f * grid.delta[0]);
-                  th = grid_ks_t<Conf>::theta(grid.coord(1, pos[1], true));
+                  r_plus = radius[pos[0]].center_hi;
+                  const value_t th = grid_ks_t<Conf>::theta(grid.coord(1, pos[1], true));
 
-                  w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, th);
-                  w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, th);
-                  gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, th);
-                  gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, th);
+                  sth = angles.sin_stagger;
+                  cth = angles.cos_stagger;
+                  w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, sth, cth);
+                  w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, sth, cth);
+                  gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, sth, cth);
+                  gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, sth, cth);
 
                   // H_2 = alpha B_2          + sqrt(gam) beta^1 D^3
                   //     = alpha gamma_22 B^2 + sqrt(gam) beta^1 D^3
@@ -486,39 +500,42 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_H(
                   } else {
                     auxH[1][idx] =
                         grid.delta[1] *
-                        (Metric_KS::alpha(a, r, th) *
-                             Metric_KS::g_22(a, r, th) * (B[1][idx]) +
+                        (Metric_KS::alpha(a, r, sth, cth) *
+                             Metric_KS::g_22(a, r, sth, cth) * (B[1][idx]) +
                          ((w_minus * gb1_minus * D[2][idx] +
                            w_plus * gb1_plus * D[2][idx.inc_x()]) /
                           (w_minus + w_plus)));
                   }
 
-                  th = grid_ks_t<Conf>::theta(grid.coord(1, pos[1], false));
-
-                  w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, th);
-                  w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, th);
-                  g13_minus = Metric_KS::g_13(a, r_minus, th);
-                  g13_plus = Metric_KS::g_13(a, r_plus, th);
-                  gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, th);
-                  gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, th);
+                  sth = angles.sin_center;
+                  cth = angles.cos_center;
+                  w_minus = Metric_KS::sqrt_gamma_tild(a, r_minus, sth, cth);
+                  w_plus = Metric_KS::sqrt_gamma_tild(a, r_plus, sth, cth);
+                  g13_minus = Metric_KS::g_13(a, r_minus, sth, cth);
+                  g13_plus = Metric_KS::g_13(a, r_plus, sth, cth);
+                  gb1_minus = Metric_KS::sq_gamma_beta(a, r_minus, sth, cth);
+                  gb1_plus = Metric_KS::sq_gamma_beta(a, r_plus, sth, cth);
 
                   // H_3 = alpha B_3                           - sqrt(gam)
                   // beta^1 D^2
                   //     = alpha (gamma_31 B^1 + gamma_33 B^3) - sqrt(gam)
                   //     beta^1 D^2
-                  auxH[2][idx] = Metric_KS::alpha(a, r, th) *
-                                     (Metric_KS::g_33(a, r, th) * (B[2][idx]) +
+                  auxH[2][idx] = Metric_KS::alpha(a, r, sth, cth) *
+                                     (Metric_KS::g_33(a, r, sth, cth) * (B[2][idx]) +
                                       ((w_minus * g13_minus * B[0][idx] +
                                         w_plus * g13_plus * B[0][idx.inc_x()]) /
                                        (w_minus + w_plus))) -
                                  ((w_minus * gb1_minus * D[1][idx] +
                                    w_plus * gb1_plus * D[1][idx.inc_x()]) /
                                   (w_minus + w_plus));
+                } else {
+                  for (int c = 0; c < 3; ++c) auxH[c][idx] = 0;
                 }
               });
         },
-        B, D, *(m_auxH), m_ks_grid.get_grid_ptrs());
+        B, D, *(m_auxH), m_radius, m_polar);
   } else if constexpr (Conf::dim == 3) {  // 3D implementation
+    m_auxH->init_dev(typename ExecPolicy<Conf>::exec_tag{});
     ExecPolicy<Conf>::launch(
         [a] LAMBDA(auto B, auto D, auto auxH, auto grid_ptrs) {
           auto& grid = ExecPolicy<Conf>::grid();
@@ -917,6 +934,8 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
     // Set new B and D at n+1: tmp = U^n + dt*beta*dU_dt(guess) +
     // dt*alpha*dU_dt(n), fused into one kernel with the same left-to-right
     // arithmetic order as the previous copy_from + add_by chain.
+    auto& nextB = (i == 1 ? *this->B : *m_tmpB);
+    auto& nextD = (i == 1 ? *this->E : *m_tmpD);
     value_t sb = dt * this->m_beta;
     value_t sa = dt * this->m_alpha;
     ExecPolicy<Conf>::launch(
@@ -935,32 +954,16 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
                 }
               });
         },
-        *m_tmpB, *m_tmpD, *(this->B), *(this->E), *m_tmpdB_dt, *m_tmpdD_dt,
+        nextB, nextD, *(this->B), *(this->E), *m_tmpdB_dt, *m_tmpdD_dt,
         *m_dB_dt, *m_dD_dt);
 
     // Communicate the result (B and D fused into one message per direction)
     if (this->m_comm != nullptr) {
-      this->m_comm->send_guard_cells(*m_tmpB, *m_tmpD);
+      this->m_comm->send_guard_cells(nextB, nextD);
     }
 
-    boundary_conditions(*m_tmpD, *m_tmpB);
+    boundary_conditions(nextD, nextB);
   }
-
-  // Copy the result back to B and E in one fused kernel
-  ExecPolicy<Conf>::launch(
-      [] LAMBDA(auto B, auto E, auto tmpB, auto tmpD) {
-        auto &grid = ExecPolicy<Conf>::grid();
-        auto ext = grid.extent();
-        using idx_t = typename Conf::idx_t;
-        ExecPolicy<Conf>::loop(idx_t(0, ext), idx_t(ext.size(), ext),
-                               [&] LAMBDA(auto idx) {
-                                 for (int c = 0; c < 3; c++) {
-                                   B[c][idx] = tmpB[c][idx];
-                                   E[c][idx] = tmpD[c][idx];
-                                 }
-                               });
-      },
-      *(this->B), *(this->E), *m_tmpB, *m_tmpD);
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -1645,9 +1648,6 @@ template <typename Conf, template <class> class ExecPolicy>
 void
 field_solver_mod<Conf, ExecPolicy,
                  coord_policy_gr_ks_sph>::compute_DdotB_J_B() {
-  DdotB->init_dev(typename ExecPolicy<Conf>::exec_tag{});
-  Bmag->init_dev(typename ExecPolicy<Conf>::exec_tag{});
-  Jmag->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   auto a = m_a;
   ExecPolicy<Conf>::launch(
       [a] LAMBDA(auto DdotB, auto Bmag, auto Jmag, auto e, auto b, auto j,

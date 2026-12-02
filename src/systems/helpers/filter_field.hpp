@@ -213,9 +213,9 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
                   boundary_cell[i * 2 + 1] =
                       is_boundary[i * 2 + 1] &&
                       (pos[i] == grid.dims[i] - grid.guard[i] - 1 + stagger[i]);
-                  result[idx] =
-                      detail::field_filter<Dim>::apply(idx, f, boundary_cell);
                 }
+                result[idx] =
+                    detail::field_filter<Dim>::apply(idx, f, boundary_cell);
               }
             });
         // result, f);
@@ -265,11 +265,11 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
                   boundary_cell[i * 2 + 1] =
                       is_boundary[i * 2 + 1] &&
                       (pos[i] == grid.dims[i] - grid.guard[i] - 1 + stagger[i]);
-                  result[idx] =
-                      detail::field_filter_with_geom_factor<Dim>::apply(
-                          idx, f, factor, boundary_cell) /
-                      factor[idx];
                 }
+                result[idx] =
+                    detail::field_filter_with_geom_factor<Dim>::apply(
+                        idx, f, factor, boundary_cell) /
+                    factor[idx];
               }
             });
         // result, f, factor);

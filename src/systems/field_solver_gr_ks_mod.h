@@ -91,7 +91,16 @@ class field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>
   // Auxiliary fields E and H
   // std::unique_ptr<vector_field<Conf>> m_auxE, m_auxH;
   nonown_ptr<vector_field<Conf>> m_auxE, m_auxH;
-  std::unique_ptr<vector_field<Conf>> m_dD_dt_prev3, m_dB_dt_prev3;
+  // Half steps are evaluated from the original cell coordinate. Rounding a
+  // neighboring center/stagger instead changes the metric in single precision.
+  struct radial_samples {
+    value_t center, stagger, center_lo, center_hi, stagger_lo, stagger_hi;
+  };
+  struct polar_samples {
+    value_t sin_center, cos_center, sin_stagger, cos_stagger;
+  };
+  buffer<radial_samples> m_radius;
+  buffer<polar_samples> m_polar;
 };
 
 }  // namespace Aperture

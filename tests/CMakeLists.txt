@@ -44,6 +44,7 @@ if (use_cuda AND CMAKE_CUDA_COMPILER)
     "test_math.cu"
     "test_cusparse.cu"
     "test_rng.cu"
+    "test_ks_field_cache.cpp"
     # "compare_new_pusher_sph.cpp"
     )
   set_source_files_properties(${test_dev_src} PROPERTIES LANGUAGE CUDA)
@@ -55,6 +56,7 @@ elseif(use_hip)
     "test_grid.cu"
     "test_math.cu"
     "test_rng.cu"
+    "test_ks_field_cache.cpp"
     # "compare_new_pusher_sph.cpp"
     )
   set_source_files_properties(${test_dev_src} PROPERTIES
@@ -236,7 +238,7 @@ endfunction()
 
 aperture_add_test(unit_tests TARGET tests LABEL unit TIMEOUT 1800)
 if(NOT (use_cuda OR use_hip))
-  add_executable(test_gr2d_step test_gr2d_step.cpp)
+  add_executable(test_gr2d_step test_gr2d_step.cpp test_ks_field_cache.cpp)
   target_link_libraries(test_gr2d_step PRIVATE Aperture Catch2::Catch2WithMain)
   aperture_add_test(gr2d_step TARGET test_gr2d_step LABEL unit TIMEOUT 120)
   if(MPIEXEC_EXECUTABLE)

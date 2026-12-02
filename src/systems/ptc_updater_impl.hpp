@@ -48,6 +48,9 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::ptc_updater(
   // Allocate the tmp array for current filtering
   m_tmpj.set_memtype(ExecPolicy<Conf>::tmp_mem_type());
   m_tmpj.resize(m_grid.extent());
+  // Filtering copies the whole scratch array back, including exterior guard
+  // cells outside every component's stencil. Checkpoints store those cells.
+  m_tmpj.assign(typename ExecPolicy<Conf>::exec_tag{}, value_t(0));
 
   ExecPolicy<Conf>::set_grid(m_grid);
 

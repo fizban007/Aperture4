@@ -34,6 +34,25 @@
 
 namespace Aperture {
 
+// Adjacent particles can sit on opposite halves of a cell. Select the two
+// stencil indices once, before the loads, to keep both halves on one wave path.
+// Preserve the weights and nesting of interp_t<1, 2> used by the second kick.
+struct ks_linear_gather_2d {
+  template <typename T, typename Ptr, typename Idx>
+  HD_INLINE T operator()(const vec_t<T, 3>& x, const Ptr& f, const Idx& idx,
+                         const extent_t<2>&, stagger_t stagger) const {
+    const bool xl = x[0] < T(0.5), yl = x[1] < T(0.5);
+    auto lo = idx.inc_x(-int(!stagger[0] && xl)).inc_y(-int(!stagger[1] && yl));
+    T x0 = stagger[0] ? T(1) - x[0] : (xl ? x[0] + T(0.5) : x[0] - T(0.5));
+    T x1 = stagger[0] ? x[0] : (xl ? T(0.5) - x[0] : T(1.5) - x[0]);
+    T y0 = stagger[1] ? T(1) - x[1] : (yl ? x[1] + T(0.5) : x[1] - T(0.5));
+    T y1 = stagger[1] ? x[1] : (yl ? T(0.5) - x[1] : T(1.5) - x[1]);
+    auto hi = lo.inc_y();
+    return y0 * (x0 * f[lo] + x1 * f[lo.inc_x()]) +
+           y1 * (x0 * f[hi] + x1 * f[hi.inc_x()]);
+  }
+};
+
 /// This is the Kerr Schild coordinate policy
 template <typename Conf>
 class coord_policy_gr_ks_sph {
@@ -103,13 +122,16 @@ class coord_policy_gr_ks_sph {
       // printf("%f, %f, %f\n", context.B[0], context.B[1], context.B[2]);
     }
 
-    move_ptc(grid, context, x_global, pos, dt, false);
-    // move_ptc(grid, context, x_global, pos, dt, true);
+    // The final kick computes u^0 for charged particles. Only a particle
+    // that skips that kick needs the geodesic energy here.
+    move_ptc(grid, context, x_global, pos, dt, false,
+             Conf::dim != 2 || check_flag(context.flag, PtcFlag::ignore_EM));
 
     // Second half push
     if (!check_flag(context.flag, PtcFlag::ignore_EM)) {
       auto idx = typename Conf::idx_t(pos, ext);
-      auto interp = interp_t<1, Conf::dim>{};
+      std::conditional_t<Conf::dim == 2, ks_linear_gather_2d,
+                         interp_t<1, Conf::dim>> interp;
       context.E[0] = interp(context.new_x, m_E[0], idx, ext, stagger_t(0b110));
       context.E[1] = interp(context.new_x, m_E[1], idx, ext, stagger_t(0b101));
       context.E[2] = interp(context.new_x, m_E[2], idx, ext, stagger_t(0b011));
@@ -130,7 +152,7 @@ class coord_policy_gr_ks_sph {
   HD_INLINE void move_ptc(const Grid<Conf::dim, value_t> &grid,
                           PtcContext &context, vec_t<value_t, 3> &new_x,
                           index_t<Conf::dim> &pos, value_t dt,
-                          bool is_photon) const {
+                          bool is_photon, bool store_energy = true) const {
     vec_t<value_t, 3> x_global = new_x;
     // Both new_x and u are updated
     value_t dr;
@@ -197,7 +219,8 @@ class coord_policy_gr_ks_sph {
     }
 
     // Update the energy of the particle for reference
-    context.gamma = Metric_KS::u0(m_a, r, th, context.p, is_photon);
+    if (store_energy)
+      context.gamma = Metric_KS::u0(m_a, r, th, context.p, is_photon);
   }
 
   // Inline functions to be called in the photon update loop

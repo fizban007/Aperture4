@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "systems/helpers/particle_params.hpp"
+
 #include "data/rng_states.h"
 #include "framework/environment.h"
 #include "systems/helpers/filter_field.hpp"
@@ -39,10 +41,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::ptc_updater(
     const grid_t<Conf> &grid)
     : m_grid(grid) {
   sim_env().params().get_value("fld_output_interval", m_data_interval);
-  // By default, rho_interval is the same as field output interval
-  m_rho_interval = m_data_interval;
-  // Override if there is a specific rho_interval option specified
-  sim_env().params().get_value("rho_interval", m_rho_interval);
+  m_rho_interval = charge_deposit_interval(m_data_interval);
 
   sim_env().params().get_value("sort_interval", m_sort_interval);
   sim_env().params().get_value("current_smoothing", m_filter_times);
@@ -81,22 +80,7 @@ template <typename Conf, template <class> class ExecPolicy,
           template <class> class PhysicsPolicy>
 void
 ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::init_charge_mass() {
-  // Default values are 1.0
-  float q_e = 1.0;
-  float ion_mass = 1.0;
-  sim_env().params().get_value("q_e", q_e);
-  sim_env().params().get_value("ion_mass", ion_mass);
-
-  for (int i = 0; i < (max_ptc_types); i++) {
-    m_charges[i] = q_e;
-    m_masses[i] = q_e;
-  }
-  m_charges[(int)PtcType::electron] *= -1.0;
-  m_masses[(int)PtcType::ion] *= ion_mass;
-
-  // #ifdef CUDA_ENABLED
-  //   init_dev_charge_mass(this->m_charges.data(), this->m_masses.data());
-  // #endif
+  init_species_charge_mass(m_charges, m_masses);
 }
 
 template <typename Conf, template <class> class ExecPolicy,

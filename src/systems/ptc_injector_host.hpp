@@ -61,7 +61,7 @@ class ptc_injector<Conf, exec_policy_host> {
     auto max_num = ptc->size();
     size_t cum_num = 0;
     auto tracked_fraction = m_tracked_fraction;
-    size_t ptc_id_base = ptc->ptc_id()[0];
+    auto& ptc_id_base = ptc->ptc_id()[0];
     size_t track_rank = sim_env().get_rank();
     track_rank <<= 32;
 

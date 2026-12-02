@@ -17,7 +17,6 @@
 
 #include "core/cuda_control.h"
 #include "core/enum_types.h"
-#include "cuda_runtime_api.h"
 #include "framework/config.h"
 #include "framework/environment.h"
 #include "injector.h"
@@ -26,9 +25,8 @@
 #include "systems/field_solver_gr_ks.h"
 #include "systems/grid_ks.h"
 #include "systems/ptc_updater.h"
-#include "systems/policies/exec_policy_gpu.hpp"
+#include "systems/policies/exec_policy_dynamic.hpp"
 #include "systems/radiative_transfer.h"
-#include "systems/radiation/gr_ks_ic_radiation_scheme.hpp"
 #include "utils/util_functions.h"
 
 using namespace std;
@@ -43,25 +41,24 @@ void initial_vacuum_monopole(vector_field<Conf> &B, vector_field<Conf> &D,
 using namespace Aperture;
 
 int main(int argc, char *argv[]) {
-  typedef Config<2, Scalar> Conf;
+  typedef Config<2> Conf;
   using value_t = Conf::value_t;
 
   auto &env = sim_environment::instance(&argc, &argv);
 
   env.params().add("log_level", (int64_t)LogLevel::debug);
 
-  domain_comm<Conf> comm;
+  domain_comm<Conf, exec_policy_dynamic> comm;
   grid_ks_t<Conf> grid(comm);
 
-  auto solver = env.register_system<field_solver_gr_ks_cu<Conf>>(grid, &comm);
   auto pusher = env.register_system<
-      ptc_updater<Conf, exec_policy_gpu, coord_policy_gr_ks_sph>>(grid,
-                                                                       comm);
+      ptc_updater<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
+  env.register_system<field_solver<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
   auto injector = env.register_system<bh_injector<Conf>>(grid);
   // auto rt = env.register_system<
-  //     radiative_transfer<Conf, exec_policy_gpu, coord_policy_gr_ks_sph,
+  //     radiative_transfer<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph,
   //                        gr_ks_ic_radiation_scheme>>(grid, &comm);
-  auto exporter = env.register_system<data_exporter<Conf, exec_policy_gpu>>(grid, &comm);
+  auto exporter = env.register_system<data_exporter<Conf, exec_policy_dynamic>>(grid, &comm);
 
   env.init();
 

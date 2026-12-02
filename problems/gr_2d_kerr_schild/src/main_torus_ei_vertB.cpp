@@ -296,17 +296,26 @@ main(int argc, char  * argv[]) {
   // env.params().add("log_level", (int64_t)LogLevel::debug);
 
   domain_comm<Conf, exec_policy_dynamic> comm;
+  // The torus always creates ions, including when radiative transfer is off.
+  if (env.params().get_as<int64_t>("num_species", 2) <= int(PtcType::ion)) {
+    Logger::print_err("torus_ei_vertB needs num_species >= 3 for the ion charge deposit");
+    return 1;
+  }
+
   grid_ks_t<Conf> grid(comm);
 
   auto pusher = env.register_system<ptc_updater<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
   auto moments = env.register_system<compute_moments_gr_ks<Conf, exec_policy_dynamic>>(grid);
-  // auto injector = env.register_system<bh_injector<Conf>>(grid);
-  auto tracker  =  env.register_system<gather_tracked_ptc<Conf, exec_policy_dynamic>>(grid);
-  auto radiation = env.register_system<
-    radiative_transfer<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph,
-                       default_radiation_scheme_gr>>(grid, &comm);
-                      //  gr_ks_ic_radiation_scheme_fido>>(grid, &comm);
-  auto solver = env.register_system<field_solver_mod<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
+  env.register_system<gather_tracked_ptc<Conf, exec_policy_dynamic>>(grid);
+  bool use_radiation = true, use_bh_injector = false;
+  env.params().get_value("use_radiation", use_radiation);
+  env.params().get_value("use_bh_injector", use_bh_injector);
+  if (use_radiation) {
+    env.register_system<radiative_transfer<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph,
+                                           default_radiation_scheme_gr>>(grid, &comm);
+  }
+  env.register_system<field_solver_mod<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
+  if (use_bh_injector) env.register_system<bh_injector<Conf>>(grid);
   auto exporter  = env.register_system<data_exporter<Conf, exec_policy_dynamic>>(grid, &comm);
 
   env.init();
@@ -394,7 +403,7 @@ main(int argc, char  * argv[]) {
   // still filled two at a time -- even slot electron, odd slot PtcType::ion --
   // so the torus starts charge neutral; the ion/electron mass ratio is the
   // "ion_mass" parameter. Secondaries from pair production remain e+/e- with
-  // mass ratio 1, since only PtcType::ion is scaled by ion_mass.
+  // equal mass in either normalization.
   // NOTE: requires num_species = 3 in the config, because PtcType::ion == 2
   // and the ion charge deposit indexes Rho[sp] with no bounds check.
   ptc_inj.inject_e_i_plasma(

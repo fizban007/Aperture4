@@ -1,5 +1,7 @@
 #pragma once
 
+#include "systems/helpers/particle_params.hpp"
+
 #include "core/detail/multi_array_helpers.h"
 #include "systems/vlasov_solver.h"
 
@@ -39,18 +41,7 @@ vlasov_solver<Conf, Dim_P, ExecPolicy, CoordPolicy>::vlasov_solver(
       m_grid, m_momentum_ext.data(), m_momentum_lower.data(),
       m_momentum_upper.data());
 
-  // Default values are 1.0
-  float q_e = 1.0;
-  float ion_mass = 1.0;
-  sim_env().params().get_value("q_e", q_e);
-  sim_env().params().get_value("ion_mass", ion_mass);
-
-  for (int i = 0; i < (max_ptc_types); i++) {
-    m_charges[i] = q_e;
-    m_masses[i] = q_e;
-  }
-  m_charges[(int)PtcType::electron] *= -1.0;
-  m_masses[(int)PtcType::ion] *= ion_mass;
+  init_species_charge_mass(m_charges, m_masses);
 }
 
 template <typename Conf, int Dim_P, template <class> class ExecPolicy,

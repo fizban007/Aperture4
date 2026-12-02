@@ -62,11 +62,11 @@ main(int argc, char *argv[]) {
   auto pusher = env.register_system<
       ptc_updater<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
   auto moments = env.register_system<compute_moments<Conf, exec_policy_dynamic>>(grid);
-  auto injector = env.register_system<bh_injector<Conf>>(grid);
   auto tracker =
       env.register_system<gather_tracked_ptc<Conf, exec_policy_dynamic>>(grid);
   auto solver = env.register_system<
       field_solver<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
+  auto injector = env.register_system<bh_injector<Conf>>(grid);
   auto exporter =
       env.register_system<data_exporter<Conf, exec_policy_dynamic>>(grid, &comm);
 

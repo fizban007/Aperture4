@@ -38,6 +38,10 @@ add_aperture_executable(grpic "main.cpp")
 target_link_libraries(grpic gr_2d_kerr_schild)
 add_dependencies(problems grpic)
 
+add_aperture_executable(monopole_discharge "monopole_discharge.cpp")
+target_link_libraries(monopole_discharge gr_2d_kerr_schild)
+add_dependencies(problems monopole_discharge)
+
 add_aperture_executable(monopole "main_monopole.cpp")
 target_link_libraries(monopole gr_2d_kerr_schild)
 add_dependencies(problems monopole)

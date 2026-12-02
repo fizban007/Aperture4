@@ -253,6 +253,13 @@ endif()
 
 aperture_add_test(unit_tests TARGET tests LABEL unit TIMEOUT 1800)
 if(NOT (use_cuda OR use_hip))
+  if(TARGET gr_2d_kerr_schild)
+    add_executable(test_gr2d_ion_floor test_gr2d_ion_floor.cpp)
+    target_link_libraries(test_gr2d_ion_floor PRIVATE gr_2d_kerr_schild Catch2::Catch2WithMain)
+    aperture_add_test(gr2d_ion_floor TARGET test_gr2d_ion_floor LABEL unit TIMEOUT 120)
+    aperture_add_test(gr2d_ion_torus TARGET torus_ei_vertB LABEL unit TIMEOUT 120
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/check_gr2d_ion_torus.py" $<TARGET_FILE:torus_ei_vertB>)
+  endif()
   add_executable(test_gr2d_step test_gr2d_step.cpp test_ks_field_cache.cpp)
   target_link_libraries(test_gr2d_step PRIVATE Aperture Catch2::Catch2WithMain)
   aperture_add_test(gr2d_step TARGET test_gr2d_step LABEL unit TIMEOUT 120)

@@ -43,22 +43,28 @@ class bh_injector : public system_t {
   void register_data_components() override;
 
  private:
-  value_t m_inj_thr, m_sigma_thr, m_qe;
+  using policy = exec_policy_dynamic<Conf>;
   const grid_ks_t<Conf>& m_grid;
-  multi_array<int, Conf::dim> m_num_per_cell;
-  multi_array<int, Conf::dim> m_cum_num_per_cell;
+  double m_inj_start_time = 250.0;
+  value_t m_r_min_factor = 1.02, m_r_max = 3.5;
+  value_t m_inj_thr = 0, m_sigma_thr = 20, m_density_floor = 0;
+  value_t m_inj_rate = 0, m_inj_prob = 1, m_tracked_fraction = 0;
+  int m_pairs_per_cell = 1;
+  uint32_t m_rho_interval = 1;
+  value_t m_e, m_theta_lo, m_theta_hi;
+  vec_t<value_t, max_ptc_types> m_mass_per_charge;
 
-  // curand_states_t* m_rand_states;
-  using exec_tag = typename exec_policy_dynamic<Conf>::exec_tag;
-  nonown_ptr<rng_states_t<exec_tag>> m_rng_states;
+  multi_array<uint32_t, Conf::dim> m_num_per_cell, m_cum_num_per_cell;
+  typename Conf::multi_array_t m_delta_n_per_cell;
+#ifdef GPU_ENABLED
+  buffer<unsigned char> m_scan_tmp;
+#endif
+  nonown_ptr<rng_states_t<typename policy::exec_tag>> m_rng_states;
   nonown_ptr<particle_data_t> ptc;
   nonown_ptr<vector_field<Conf>> B, D;
-  nonown_ptr<scalar_field<Conf>> DdotB, Bmag, pair_injected;
-  // std::vector<const scalar_field<Conf>*> Rho;
+  nonown_ptr<scalar_field<Conf>> pair_injected;
   data_array<scalar_field<Conf>> Rho;
 
-  using rho_ptrs_t = buffer<typename Conf::ndptr_const_t>;
-  rho_ptrs_t m_rho_ptrs;
 };
 
 template <typename Conf>

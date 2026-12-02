@@ -97,6 +97,15 @@ log(float x) {
 }
 
 HD_INLINE double
+log1p(double x) {
+  return ::log1p(x);
+}
+HD_INLINE float
+log1p(float x) {
+  return ::log1pf(x);
+}
+
+HD_INLINE double
 sqrt(double x) {
   return ::sqrt(x);
 }

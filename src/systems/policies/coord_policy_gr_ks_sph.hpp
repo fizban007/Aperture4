@@ -129,7 +129,7 @@ class coord_policy_gr_ks_sph {
                           bool is_photon) const {
     vec_t<value_t, 3> x_global = new_x;
     // Both new_x and u are updated
-    gr_ks_geodesic_advance(m_a, dt, new_x, context.p, is_photon);
+    const auto dr = gr_ks_geodesic_advance(m_a, dt, new_x, context.p, is_photon);
 
     if constexpr (Conf::dim == 2) {
       if (new_x[1] < 0.0) {
@@ -161,9 +161,13 @@ class coord_policy_gr_ks_sph {
     auto r = new_x[0];
     auto th = new_x[1];
 
-    context.new_x[0] = context.x[0] + (grid_type::from_radius(new_x[0]) -
-                                       grid_type::from_radius(x_global[0])) *
-                                          grid.inv_delta[0];
+    if constexpr (Conf::dim == 2) {
+      context.new_x[0] = context.x[0] + math::log1p(dr / x_global[0]) * grid.inv_delta[0];
+    } else {
+      context.new_x[0] = context.x[0] + (grid_type::from_radius(new_x[0]) -
+                                         grid_type::from_radius(x_global[0])) *
+                                            grid.inv_delta[0];
+    }
     context.new_x[1] = context.x[1] + (grid_type::from_theta(new_x[1]) -
                                        grid_type::from_theta(x_global[1])) *
                                           grid.inv_delta[1];
@@ -254,7 +258,6 @@ class coord_policy_gr_ks_sph {
               // j, rho, grid_ptrs);
         },
         J, Rho, rho_total, m_grid.get_grid_ptrs());
-    ExecPolicy::sync();
   }
 
   template <typename ExecPolicy>

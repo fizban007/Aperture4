@@ -211,14 +211,21 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
     return;
   }
 
-  if (m_comm != nullptr) {
-    m_comm->barrier();
-  }
+  // Enter the existing I/O barrier once, just before the first write.
+  bool wrote_output = false;
+  auto begin_output = [&] {
+    if (!wrote_output) {
+      if (m_comm != nullptr) m_comm->barrier();
+      sim_env().mark_output_step();
+      wrote_output = true;
+    }
+  };
   // When output_on_initial_step=false, suppress the file output that would
   // otherwise fire at step 0 (the initial dump). Snapshots already require
   // step > 0, so they need no guard.
   bool skip_initial = (step == 0 && !m_output_on_initial_step);
   if (!skip_initial && step % m_fld_output_interval == 0) {
+    begin_output();
     // timer::stamp("write_field");
     // Output downsampled fields!
     std::string filename =
@@ -274,6 +281,7 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
   }
 
   if (!skip_initial && m_ptc_output_interval > 0 && step % m_ptc_output_interval == 0) {
+    begin_output();
     // Output tracked particles!
     std::string filename =
         fmt::format("{}ptc.{:05d}.h5", m_output_dir, m_ptc_num);
@@ -305,6 +313,7 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
     if (it.second->m_special_output_interval == 0) continue;
 
     if (!skip_initial && step % it.second->m_special_output_interval == 0) {
+      begin_output();
       // Specifically write output file for this data component
 
       auto data = it.second.get();
@@ -330,6 +339,7 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
 
   // Save snapshot
   if (m_snapshot_interval > 0 && step % m_snapshot_interval == 0 && step > 0) {
+    begin_output();
     std::string snapshot_name("snapshot");
     snapshot_name += std::to_string(m_current_snapshot) + ".h5";
     bool snapshot_ok = write_snapshot(

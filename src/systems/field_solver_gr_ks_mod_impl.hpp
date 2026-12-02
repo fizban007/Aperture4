@@ -86,7 +86,6 @@ damping_boundary(vector_field<Conf>& e, vector_field<Conf>& b,
         });
       },
       e, e0, b, b0);
-  ExecPolicy<Conf>::sync();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -131,7 +130,6 @@ damping_boundary(vector_field<Conf>& e, vector_field<Conf>& b,
         });
       },
       e, e0, b, b0);
-  ExecPolicy<Conf>::sync();
 }
 
 }  // namespace
@@ -220,7 +218,7 @@ void
 field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_E(
     const vector_field<Conf>& B, const vector_field<Conf>& D) {
   auto a = m_a;
-  m_auxE->init();
+  m_auxE->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   using value_t = typename Conf::value_t;
 
   if constexpr (Conf::dim == 2) {  // 2D implementation
@@ -424,7 +422,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_E(
         },
         B, D, *(m_auxE), m_ks_grid.get_grid_ptrs());
   }
-  ExecPolicy<Conf>::sync();
   aux_boundary_condition_E(*m_auxE);
 }
 
@@ -433,7 +430,7 @@ void
 field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_H(
     const vector_field<Conf>& B, const vector_field<Conf>& D) {
   auto a = m_a;
-  m_auxH->init();
+  m_auxH->init_dev(typename ExecPolicy<Conf>::exec_tag{});
 
   if constexpr (Conf::dim == 2) {  // 2D implementation
     ExecPolicy<Conf>::launch(
@@ -613,7 +610,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_H(
         },
         B, D, *(m_auxH), m_ks_grid.get_grid_ptrs());
   }
-  ExecPolicy<Conf>::sync();
   aux_boundary_condition_H(*m_auxH);
 }
 
@@ -626,7 +622,7 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_dB_dt(
   if (this->m_comm != nullptr) {
     is_boundary = this->m_comm->domain_info().is_boundary;
   }
-  dB_dt.init();
+  dB_dt.init_dev(typename ExecPolicy<Conf>::exec_tag{});
   compute_aux_E(B, D);
 
   using namespace Metric_KS;
@@ -718,7 +714,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_dB_dt(
         },
         *(m_auxE), dB_dt, m_ks_grid.get_grid_ptrs());
   }
-  ExecPolicy<Conf>::sync();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -734,7 +729,7 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_dD_dt(
   //   printf("is_boundary[%d] is %d, expected %d\n", i, is_boundary[i],
   //          this->m_comm->domain_info().is_boundary[i]);
   // }
-  dD_dt.init();
+  dD_dt.init_dev(typename ExecPolicy<Conf>::exec_tag{});
   compute_aux_H(B, D);
 
   using namespace Metric_KS;
@@ -856,7 +851,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_dD_dt(
         },
         *(m_auxH), J, dD_dt, m_ks_grid.get_grid_ptrs());
   }
-  ExecPolicy<Conf>::sync();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -890,7 +884,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
                                });
       },
       *m_tmpB, *m_tmpD, *(this->B), *(this->E), *m_dB_dt, *m_dD_dt);
-  ExecPolicy<Conf>::sync();
 
   // Communicate if necessary. B and D are fused into a single message per
   // direction to halve the exchange count.
@@ -929,7 +922,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
         },
         *m_tmpB, *m_tmpD, *(this->B), *(this->E), *m_tmpdB_dt, *m_tmpdD_dt,
         *m_dB_dt, *m_dD_dt);
-    ExecPolicy<Conf>::sync();
 
     // Communicate the result (B and D fused into one message per direction)
     if (this->m_comm != nullptr) {
@@ -954,7 +946,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
                                });
       },
       *(this->B), *(this->E), *m_tmpB, *m_tmpD);
-  ExecPolicy<Conf>::sync();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -1023,7 +1014,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::boundary_conditions(
             // });
           },
           D, B, this->E0, this->B0);
-      ExecPolicy<Conf>::sync();
     }
     if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[2]) {
       // Axis at theta = 0
@@ -1045,7 +1035,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::boundary_conditions(
             });
           },
           D, B);
-      ExecPolicy<Conf>::sync();
     }
     if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[3]) {
       // Axis at theta = pi
@@ -1068,7 +1057,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::boundary_conditions(
             });
           },
           D, B);
-      ExecPolicy<Conf>::sync();
     }
   } else if constexpr (Conf::dim == 3) {  // 3D implementation
     if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[0]) {
@@ -1101,7 +1089,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::boundary_conditions(
             });
           },
           D, B, this->E0, this->B0);
-      ExecPolicy<Conf>::sync();
     }
     if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[2]) {
       // Axis at theta = 0
@@ -1169,7 +1156,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::boundary_conditions(
             });
           },
           D, B, this->E0, this->B0, m_ks_grid.get_grid_ptrs());
-      ExecPolicy<Conf>::sync();
     }
     if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[3]) {
       // Axis at theta = pi
@@ -1230,7 +1216,6 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::boundary_conditions(
             });
           },
           D, B, this->E0, this->B0, m_ks_grid.get_grid_ptrs());
-      ExecPolicy<Conf>::sync();
     }
   }
 }
@@ -1273,7 +1258,6 @@ field_solver_mod<Conf, ExecPolicy,
             });
           },
           auxE, m_ks_grid.get_grid_ptrs());
-      ExecPolicy<Conf>::sync();
     }
     if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[3]) {
       // Axis at theta = theta_max
@@ -1308,7 +1292,6 @@ field_solver_mod<Conf, ExecPolicy,
             });
           },
           auxE, m_ks_grid.get_grid_ptrs());
-      ExecPolicy<Conf>::sync();
     }
   }
 }
@@ -1351,7 +1334,6 @@ field_solver_mod<Conf, ExecPolicy,
             });
           },
           auxH, m_ks_grid.get_grid_ptrs());
-      ExecPolicy<Conf>::sync();
     }
     if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[3]) {
       // Axis at theta = theta_max
@@ -1386,7 +1368,6 @@ field_solver_mod<Conf, ExecPolicy,
             });
           },
           auxH, m_ks_grid.get_grid_ptrs());
-      ExecPolicy<Conf>::sync();
     }
   }
 }
@@ -1422,8 +1403,8 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::update_explicit(
 template <typename Conf, template <class> class ExecPolicy>
 void
 field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_divs_e_b() {
-  this->divE->init();
-  this->divB->init();
+  this->divE->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+  this->divB->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   auto a = m_a;
   // if (this->m_comm != nullptr) {
   //   this->m_comm->send_guard_cells(*(this->B));
@@ -1573,7 +1554,7 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_divs_e_b() {
 template <typename Conf, template <class> class ExecPolicy>
 void
 field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_flux() {
-  this->flux->init();
+  this->flux->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   auto a = m_a;
   if constexpr (Conf::dim == 2) {
     ExecPolicy<Conf>::launch(
@@ -1649,9 +1630,9 @@ template <typename Conf, template <class> class ExecPolicy>
 void
 field_solver_mod<Conf, ExecPolicy,
                  coord_policy_gr_ks_sph>::compute_DdotB_J_B() {
-  DdotB->init();
-  Bmag->init();
-  Jmag->init();
+  DdotB->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+  Bmag->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+  Jmag->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   auto a = m_a;
   ExecPolicy<Conf>::launch(
       [a] LAMBDA(auto DdotB, auto Bmag, auto Jmag, auto e, auto b, auto j,

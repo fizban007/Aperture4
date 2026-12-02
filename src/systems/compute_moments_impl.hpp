@@ -181,18 +181,18 @@ compute_moments<Conf, ExecPolicy>::init_components() {
   // Logger::print_info("size is {}", m_size);
   for (int n = 0; n < m_size; n++) {
     if (m_compute_first_moments) {
-      ptc_num.init();
-      ptc_flux.init();
+      ptc_num[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+      ptc_flux[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
     }
     if (m_compute_second_moments) {
-      T00.init();
-      T0i.init();
-      T11.init();
-      T12.init();
-      T13.init();
-      T22.init();
-      T23.init();
-      T33.init();
+      T00[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+      T0i[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+      T11[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+      T12[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+      T13[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+      T22[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+      T23[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+      T33[n]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
     }
   }
   // Logger::print_info("Initialized");

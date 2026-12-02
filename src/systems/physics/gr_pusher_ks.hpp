@@ -180,8 +180,9 @@ gr_ks_position_advance(value_t a, value_t dt, vec_t<value_t, 3> &x,
   x = x1;
 }
 
+// Return the final midpoint radial increment before it is rounded into x[0].
 template <typename value_t>
-HOST_DEVICE void
+HOST_DEVICE value_t
 gr_ks_geodesic_advance(value_t a, value_t dt, vec_t<value_t, 3> &x,
                        vec_t<value_t, 3> &u, bool is_photon = false,
                        int n_iter = 5) {
@@ -209,16 +210,20 @@ gr_ks_geodesic_advance(value_t a, value_t dt, vec_t<value_t, 3> &x,
   //   // printf("u_0 is %f\n", Metric_KS::u_0(a, x[0], x[1], u));
   // } else {
     // Use predictor-corrector for particle
+    value_t dr = 0;
     for (int i = 0; i < n_iter; i++) {
       auto x_tmp = (x0 + x1) * 0.5;
       auto u_tmp = (u0 + u1) * 0.5;
-      x1 = x0 + geodesic_ks_x_rhs(a, x_tmp, u_tmp, is_photon) * dt;
+      auto dx = geodesic_ks_x_rhs(a, x_tmp, u_tmp, is_photon) * dt;
+      dr = dx[0];
+      x1 = x0 + dx;
       u1 = u0 + geodesic_ks_u_rhs(a, x_tmp, u_tmp, is_photon) * dt;
     }
     // printf("x is %f, %f, %f, u is %f, %f, %f\n", x1[0], x1[1], x1[2], u1[0], u1[1], u1[2]);
     // printf("u_0 is %f\n", Metric_KS::u_0(a, x1[0], x1[1], u1));
     x = x1;
     u = u1;
+    return dr;
   // }
 }
 

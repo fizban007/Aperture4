@@ -189,7 +189,6 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update(
   Logger::print_detail("Updating {} particles", ptc->number());
   // timer::stamp();
   update_particles(dt, step);
-  ExecPolicy<Conf>::sync();
   // timer::show_duration_since_stamp("update", "ms");
 
   // if (traits::has_update<CoordPolicy<Conf>,
@@ -219,7 +218,6 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update(
       }
     }
   }
-  ExecPolicy<Conf>::sync();
   // timer::show_duration_since_stamp("commJRho", "ms");
 
   // timer::stamp();
@@ -273,10 +271,10 @@ template <typename Conf, template <class> class ExecPolicy,
 void
 ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update_particles(
     value_t dt, uint32_t step, size_t begin, size_t end) {
-  J->init();
-  rho_total->init();
+  J->init_dev(typename ExecPolicy<Conf>::exec_tag{});
+  rho_total->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   for (int i = 0; i < Rho.size(); i++) {
-    Rho[i]->init();
+    Rho[i]->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   }
 
   if (end - begin <= 0) return;
@@ -444,12 +442,13 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update_particles(
         // ptc, E, B, J, Rho, grid, phys_policy);
       },
       *ptc, *E, *B, *J, Rho, *rho_total, *rng_states);
-  ExecPolicy<Conf>::sync();
   // timer::show_duration_since_stamp("ptc update loop", "ms", "ptc");
 
   // timer::stamp("process");
   coord_policy.template process_J_Rho<ExecPolicy<Conf>>(*J, Rho, *rho_total, dt,
                                                         deposit_rho);
+  // update_particles is also a standalone, timed API.
+  ExecPolicy<Conf>::sync();
   // timer::show_duration_since_stamp("ptc update process J rho", "ms",
   // "process");
 }
@@ -475,7 +474,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update_photons(
   auto coord_policy = *m_coord_policy;
   bool deposit_rho = (step % rho_interval == 0);
 
-  rho_ph->init();
+  rho_ph->init_dev(typename ExecPolicy<Conf>::exec_tag{});
 
   // Photon movement loop
   ExecPolicy<Conf>::launch(

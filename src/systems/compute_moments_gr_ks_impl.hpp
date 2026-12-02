@@ -109,7 +109,6 @@ compute_moments_gr_ks<Conf, ExecPolicy>::update(double dt, uint32_t step) {
         *(this->ptc), this->ptc_num, this->ptc_flux, this->T00, this->T0i,
         this->T11, this->T12, this->T13, this->T22, this->T23, this->T33,
         m_grid.get_grid_ptrs());
-    ExecPolicy<Conf>::sync();
     // Then compute photon moments if applicable
     if (this->m_photon_data) {
       size_t ph_num = this->ph->number();
@@ -168,9 +167,9 @@ compute_moments_gr_ks<Conf, ExecPolicy>::update(double dt, uint32_t step) {
             *(this->ph), this->ptc_num[size - 1], this->ptc_flux[size - 1], this->T00[size - 1],
             this->T0i[size - 1], this->T11[size - 1], this->T12[size - 1], this->T13[size - 1],
             this->T22[size - 1], this->T23[size - 1], this->T33[size - 1], m_grid.get_grid_ptrs());
-        ExecPolicy<Conf>::sync();
       }
     }
+    ExecPolicy<Conf>::sync();
   }
 }
 

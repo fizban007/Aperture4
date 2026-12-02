@@ -179,6 +179,7 @@ sim_environment_impl::init() {
 
 void
 sim_environment_impl::update() {
+  m_output_this_step = false;
   if (step % perf_interval == 0 && step > 0) {
     Logger::print_info("=== Time step {}, Time is {:.5f} ===", step, time);
   }
@@ -220,16 +221,18 @@ sim_environment_impl::run() {
   }
 
   Logger::print_debug("Max steps is: {}", max_steps);
+  int ranks = 1;
+  if (m_use_mpi) MPI_Comm_size(MPI_COMM_WORLD, &ranks);
   while (step <= max_steps) {
     update();
 
-    // Cheap consensus on whether any rank received SIGUSR1. Logical-OR
-    // reduction so all ranks stop on the same step. Safe alongside any cart
-    // communicator: the operation lives on MPI_COMM_WORLD's context, and the
-    // result is rank-order-independent.
+    // update() advanced step to the resume point. Every rank makes the same
+    // polling decision, even when only one rank received the signal.
+    if (ranks > 1 && step % 100 != 0 && !m_output_this_step && step <= max_steps)
+      continue;
     int local_stop = (s_stop_requested != 0) ? 1 : 0;
     int global_stop = local_stop;
-    if (m_use_mpi) {
+    if (ranks > 1) {
       MPI_Allreduce(&local_stop, &global_stop, 1, MPI_INT, MPI_LOR,
                     MPI_COMM_WORLD);
     }

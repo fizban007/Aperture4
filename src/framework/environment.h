@@ -67,6 +67,7 @@ class sim_environment_impl {
   double dt;
   double time;
   float step_time = 0.0f;
+  bool m_output_this_step = false;
   int m_rank = 0;
   uint32_t step;
   uint32_t max_steps;
@@ -347,6 +348,8 @@ class sim_environment_impl {
   // Set asynchronously by SIGUSR1 handler; checked in the run loop.
   static volatile std::sig_atomic_t s_stop_requested;
 
+  // Collective output paths call this on every rank, including on I/O failure.
+  void mark_output_step() { m_output_this_step = true; }
   void install_signal_handlers();
   void register_force_snapshot(std::function<bool(uint32_t, double)> f) {
     m_force_snapshot = std::move(f);

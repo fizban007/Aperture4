@@ -74,6 +74,11 @@ class field_t : public data_t {
 
   void init() override;
 
+  // Clear values on the execution side. A host_device mirror must be
+  // refreshed with copy_to_host() before a host consumer reads device results.
+  void init_dev(exec_tags::device = {});
+  void init_dev(exec_tags::host);
+
   void resize(const Grid_t& grid);
   void assign_dev(const typename Conf::value_t& value);
   void assign_host(const typename Conf::value_t& value);
@@ -209,7 +214,7 @@ class field_t : public data_t {
 
  private:
   std::array<typename Conf::multi_array_t, N> m_data;
-  std::array<bool, N> m_fullres_output;
+  std::array<bool, N> m_fullres_output{};
   vec_t<stagger_t, N> m_stagger;
   const typename Conf::grid_t* m_grid = nullptr;
   MemType m_memtype;

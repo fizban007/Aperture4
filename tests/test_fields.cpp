@@ -77,6 +77,32 @@ TEST_CASE("Initializing fields", "[fields]") {
   }
 }
 
+TEST_CASE("Execution-side field clear preserves output configuration", "[fields][init_dev]") {
+  using Conf = Config<2>;
+  auto grid = Conf::make_grid({8, 4}, {2, 2}, {1.0, 1.0}, {0.0, 0.0});
+  vector_field<Conf> field(grid, MemType::host_device);
+  field.init();
+  field.assign(7);
+  field.set_fullres_output(1, true);
+  field.init_dev();
+  CHECK(field.fullres_output(1));
+  for (int c = 0; c < 3; ++c) {
+#ifdef GPU_ENABLED
+    for (auto idx : field[c].indices()) REQUIRE(field[c][idx] == 7);
+#endif
+    field[c].copy_to_host();
+    for (auto idx : field[c].indices()) REQUIRE(field[c][idx] == 0);
+  }
+  scalar_field<Conf> scalar(grid, MemType::host_only);
+  scalar.assign(9);
+  scalar.init_dev();
+  for (auto idx : scalar[0].indices()) REQUIRE(scalar[0][idx] == 0);
+  field.assign(3);
+  field.init_dev(exec_tags::host{});
+  for (int c = 0; c < 3; ++c)
+    for (auto idx : field[c].indices()) REQUIRE(field[c][idx] == 0);
+}
+
 TEST_CASE("setting initial value from a function", "[fields]") {
   using Conf = Config<2>;
   Conf::grid_t g2;

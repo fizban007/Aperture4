@@ -221,7 +221,7 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
         // result, f);
       },
       tmp, field);
-  ExecPolicy::sync();
+  // The scratch copy follows the filter on the same stream.
   // Note: This drops the guard cell content in the original field array
   field.copy_from(tmp);
 }
@@ -275,7 +275,7 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
         // result, f, factor);
       },
       tmp, field, geom_factor);
-  ExecPolicy::sync();
+  // The scratch copy follows the filter on the same stream.
   // Note: This drops the guard cell content in the original field array
   field.copy_from(tmp);
 }

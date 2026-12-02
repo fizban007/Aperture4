@@ -71,6 +71,24 @@ field_t<N, Conf>::init() {
 
 template <int N, typename Conf>
 void
+field_t<N, Conf>::init_dev(exec_tags::device) {
+#ifdef GPU_ENABLED
+  if (m_memtype != MemType::host_only) {
+    for (auto& component : m_data) component.assign_dev(0);
+    return;
+  }
+#endif
+  assign(0);
+}
+
+template <int N, typename Conf>
+void
+field_t<N, Conf>::init_dev(exec_tags::host) {
+  for (auto& component : m_data) component.assign_host(0);
+}
+
+template <int N, typename Conf>
+void
 field_t<N, Conf>::resize(const Grid_t& grid) {
   m_grid = &grid;
   for (int i = 0; i < N; i++) {

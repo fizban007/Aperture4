@@ -1,3 +1,4 @@
+#include "catch2/catch_session.hpp"
 #include "catch2/catch_test_macros.hpp"
 #include "data/particle_data.h"
 #include "framework/config.h"
@@ -14,6 +15,13 @@
 #include <csignal>
 
 using namespace Aperture;
+
+int main(int argc, char** argv) {
+  int result = Catch::Session().run(argc, argv);
+  // A filtered test can initialize MPI without constructing a domain_comm.
+  sim_environment::kill_instance();
+  return result;
+}
 
 namespace {
 using Conf = Config<2>;

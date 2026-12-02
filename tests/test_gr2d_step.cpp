@@ -232,8 +232,8 @@ TEST_CASE("2D KS charged push, deposit and predictor-corrector parity",
   REQUIRE(ptc->number() == 2);
   REQUIRE(ptc->cell[0] == Conf::idx(index_t<2>(7, 7), grid.extent()).linear);
   REQUIRE(ptc->cell[1] == cell);
-  // Component norms include guard cells. Reference recorded with the same
-  // three coupled steps on 5d617ece, before the fp32 radial increment fix.
+  // Reference from the same three CPU steps using interpolator<bspline<1>, 2>
+  // for both electromagnetic kicks. Field and current norms include guards.
   const auto norm = [](const auto& array) {
     double sum = 0;
     for (auto idx : array.indices()) sum += double(array[idx]) * array[idx];
@@ -245,10 +245,10 @@ TEST_CASE("2D KS charged push, deposit and predictor-corrector parity",
       norm((*J)[0]), norm((*J)[1]), norm((*J)[2]), norm((*rho)[0]),
       ptc->x1[0], ptc->x1[1]};
   const std::array<double, 12> reference{
-      0.689930606089, 1.38522761167, 1.90624470454,
+      0.689930606097, 1.38522761131, 1.90624470454,
       0.454562183088, 0.923167795672, 1.44546994731,
-      0.00490368691509, 8.39883417497e-5, 0.000187155939275,
-      0.00544057397479, 0.0163337811828, 0.355970025063};
+      0.00490350628147, 8.41771719469e-5, 0.000187157398950,
+      0.00544056489798, 0.0163340196013, 0.355969965458};
   for (size_t i = 0; i < observed.size(); ++i) {
     CAPTURE(i, observed[i], reference[i]);
     CHECK(std::abs(observed[i] - reference[i]) <= 1e-4 * reference[i]);

@@ -58,6 +58,8 @@ using gpuFuncAttributes = hipFuncAttributes;
 #define gpuMalloc(ptr, size) hipMalloc(ptr, size)
 #define gpuMallocManaged(ptr, size) hipMallocManaged(ptr, size)
 #define gpuFree(ptr) hipFree(ptr)
+#define gpuMallocHost(ptr, size) hipHostMalloc(ptr, size)
+#define gpuFreeHost(ptr) hipHostFree(ptr)
 #define gpuMemcpy(dst, src, size, kind) hipMemcpy(dst, src, size, kind)
 #define gpuMemcpyAsync(dst, src, size, kind, stream) \
   hipMemcpyAsync(dst, src, size, kind, stream)
@@ -94,6 +96,8 @@ using gpuFuncAttributes = cudaFuncAttributes;
 #define gpuMalloc(ptr, size) cudaMalloc(ptr, size)
 #define gpuMallocManaged(ptr, size) cudaMallocManaged(ptr, size)
 #define gpuFree(ptr) cudaFree(ptr)
+#define gpuMallocHost(ptr, size) cudaMallocHost(ptr, size)
+#define gpuFreeHost(ptr) cudaFreeHost(ptr)
 #define gpuMemcpy(dst, src, size, kind) cudaMemcpy(dst, src, size, kind)
 #define gpuMemcpyAsync(dst, src, size, kind, stream) \
   cudaMemcpyAsync(dst, src, size, kind, stream)

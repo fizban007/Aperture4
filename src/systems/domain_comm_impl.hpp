@@ -30,8 +30,11 @@
 #include <mpi-ext.h>  // Needed for CUDA-aware check
 #endif
 
-// JM: Set this to false to try host-to-host MPI
+// GPU-aware transport is the existing HIP default. Builds without device MPI
+// can stage the same wire format through pinned host buffers.
+#ifndef USE_GPU_AWARE_MPI
 #define USE_GPU_AWARE_MPI true
+#endif
 
 #if (CUDA_ENABLED && USE_GPU_AWARE_MPI && defined(MPIX_CUDA_AWARE_SUPPORT) && \
     MPIX_CUDA_AWARE_SUPPORT) || (HIP_ENABLED && USE_GPU_AWARE_MPI)
@@ -45,132 +48,34 @@ namespace Aperture {
 
 namespace detail {
 
-// Batched slab pack/unpack kernels for guard-cell exchange. Each call is one
-// kernel covering all components (3 for one vector field, 6 for two fused
-// fields) and does NOT synchronize -- the caller issues a single
-// ExecPolicy::sync() after launching the packs for both directions, replacing
-// the per-component kernel+sync round-trips of the generic copy() helper.
-
-template <typename Conf, template <class> class ExecPolicy>
-void transfer_slab(typename Conf::multi_array_t& dst, typename Conf::multi_array_t& src,
-                   index_t<Conf::dim> dst_pos, index_t<Conf::dim> src_pos,
-                   extent_t<Conf::dim> slab, bool add) {
-  const auto dst_ext = dst.extent(), src_ext = src.extent();
-  ExecPolicy<Conf>::launch([=] LAMBDA(auto out, auto in) {
-    using idx = idx_col_major_t<Conf::dim>;
-    ExecPolicy<Conf>::loop(idx(0, slab), idx(slab.size(), slab), [&] LAMBDA(auto n) {
-      const auto pos = get_pos(n, slab);
-      auto& value = out[out.get_idx(dst_pos + pos, dst_ext)];
-      auto input = in[in.get_idx(src_pos + pos, src_ext)];
-      if (add) value += input;
-      else value = input;
+// The wire layout is component-major, with each slab in column-major order.
+// Fields themselves retain Conf::idx_t (including non-column-major layouts).
+enum class slab_op { pack, unpack, local };
+template <slab_op Op, typename Conf, template <class> class ExecPolicy>
+void
+guard_slab(typename domain_comm<Conf, ExecPolicy>::component_ptrs fields,
+           int components, typename Conf::value_t *wire,
+           extent_t<Conf::dim> ext, extent_t<Conf::dim> slab,
+           index_t<Conf::dim> src, index_t<Conf::dim> dst, bool add) {
+  ExecPolicy<Conf>::launch([=] LAMBDA() {
+    const size_t cells = slab.size();
+    ExecPolicy<Conf>::loop(size_t(0), components * cells, [&] LAMBDA(size_t n) {
+      auto *field = fields.ptr[n / cells];
+      auto pos = get_pos(idx_col_major_t<Conf::dim>(n % cells, slab), slab);
+      using idx_t = typename Conf::idx_t;
+      if constexpr (Op == slab_op::pack) {
+        wire[n] = field[idx_t(src + pos, ext).linear];
+      } else {
+        auto &out = field[idx_t(dst + pos, ext).linear];
+        auto value = (Op == slab_op::local ? field[idx_t(src + pos, ext).linear]
+                                           : wire[n]);
+        if (add)
+          out += value;
+        else
+          out = value;
+      }
     });
-  }, dst, src);
-}
-
-template <typename Conf, template <class> class ExecPolicy>
-void
-pack_vec_slab(typename Conf::multi_array_t &buf, vector_field<Conf> &f,
-              const index_t<Conf::dim> &src_pos,
-              const extent_t<Conf::dim> &slab_ext,
-              const extent_t<Conf::dim> &arr_ext,
-              const extent_t<Conf::dim> &buf_ext) {
-  ExecPolicy<Conf>::launch(
-      [src_pos, slab_ext, arr_ext, buf_ext] LAMBDA(auto buf_p, auto f_p) {
-        using col_idx_t = idx_col_major_t<Conf::dim>;
-        size_t slab_size = slab_ext.size();
-        ExecPolicy<Conf>::loop((size_t)0, 3 * slab_size, [&] LAMBDA(auto n) {
-          int c = n / slab_size;
-          auto pos = get_pos(col_idx_t(n % slab_size, slab_ext), slab_ext);
-          auto dst_pos = pos;
-          dst_pos[Conf::dim - 1] += c * slab_ext[Conf::dim - 1];
-          buf_p[buf_p.get_idx(dst_pos, buf_ext)] =
-              f_p[c][f_p[c].get_idx(src_pos + pos, arr_ext)];
-        });
-      },
-      buf, f);
-}
-
-template <typename Conf, template <class> class ExecPolicy>
-void
-unpack_vec_slab(vector_field<Conf> &f, typename Conf::multi_array_t &buf,
-                const index_t<Conf::dim> &dst_pos,
-                const extent_t<Conf::dim> &slab_ext,
-                const extent_t<Conf::dim> &arr_ext,
-                const extent_t<Conf::dim> &buf_ext, bool add_to_field) {
-  ExecPolicy<Conf>::launch(
-      [dst_pos, slab_ext, arr_ext, buf_ext,
-       add_to_field] LAMBDA(auto f_p, auto buf_p) {
-        using col_idx_t = idx_col_major_t<Conf::dim>;
-        size_t slab_size = slab_ext.size();
-        ExecPolicy<Conf>::loop((size_t)0, 3 * slab_size, [&] LAMBDA(auto n) {
-          int c = n / slab_size;
-          auto pos = get_pos(col_idx_t(n % slab_size, slab_ext), slab_ext);
-          auto src_pos = pos;
-          src_pos[Conf::dim - 1] += c * slab_ext[Conf::dim - 1];
-          auto &dst = f_p[c][f_p[c].get_idx(dst_pos + pos, arr_ext)];
-          auto val = buf_p[buf_p.get_idx(src_pos, buf_ext)];
-          if (add_to_field)
-            dst += val;
-          else
-            dst = val;
-        });
-      },
-      f, buf);
-}
-
-template <typename Conf, template <class> class ExecPolicy>
-void
-pack_vec2_slab(typename Conf::multi_array_t &buf, vector_field<Conf> &fa,
-               vector_field<Conf> &fb, const index_t<Conf::dim> &src_pos,
-               const extent_t<Conf::dim> &slab_ext,
-               const extent_t<Conf::dim> &arr_ext,
-               const extent_t<Conf::dim> &buf_ext) {
-  ExecPolicy<Conf>::launch(
-      [src_pos, slab_ext, arr_ext, buf_ext] LAMBDA(auto buf_p, auto fa_p,
-                                                   auto fb_p) {
-        using col_idx_t = idx_col_major_t<Conf::dim>;
-        size_t slab_size = slab_ext.size();
-        ExecPolicy<Conf>::loop((size_t)0, 6 * slab_size, [&] LAMBDA(auto n) {
-          int c = n / slab_size;
-          auto pos = get_pos(col_idx_t(n % slab_size, slab_ext), slab_ext);
-          auto dst_pos = pos;
-          dst_pos[Conf::dim - 1] += c * slab_ext[Conf::dim - 1];
-          auto src_idx = fa_p[0].get_idx(src_pos + pos, arr_ext);
-          buf_p[buf_p.get_idx(dst_pos, buf_ext)] =
-              (c < 3 ? fa_p[c][src_idx] : fb_p[c - 3][src_idx]);
-        });
-      },
-      buf, fa, fb);
-}
-
-template <typename Conf, template <class> class ExecPolicy>
-void
-unpack_vec2_slab(vector_field<Conf> &fa, vector_field<Conf> &fb,
-                 typename Conf::multi_array_t &buf,
-                 const index_t<Conf::dim> &dst_pos,
-                 const extent_t<Conf::dim> &slab_ext,
-                 const extent_t<Conf::dim> &arr_ext,
-                 const extent_t<Conf::dim> &buf_ext) {
-  ExecPolicy<Conf>::launch(
-      [dst_pos, slab_ext, arr_ext, buf_ext] LAMBDA(auto fa_p, auto fb_p,
-                                                   auto buf_p) {
-        using col_idx_t = idx_col_major_t<Conf::dim>;
-        size_t slab_size = slab_ext.size();
-        ExecPolicy<Conf>::loop((size_t)0, 6 * slab_size, [&] LAMBDA(auto n) {
-          int c = n / slab_size;
-          auto pos = get_pos(col_idx_t(n % slab_size, slab_ext), slab_ext);
-          auto src_pos = pos;
-          src_pos[Conf::dim - 1] += c * slab_ext[Conf::dim - 1];
-          auto val = buf_p[buf_p.get_idx(src_pos, buf_ext)];
-          auto dst_idx = fa_p[0].get_idx(dst_pos + pos, arr_ext);
-          if (c < 3)
-            fa_p[c][dst_idx] = val;
-          else
-            fb_p[c - 3][dst_idx] = val;
-        });
-      },
-      fa, fb, buf);
+  });
 }
 
 }  // namespace detail
@@ -202,6 +107,7 @@ domain_comm<Conf, ExecPolicy>::domain_comm(int *argc, char ***argv) {
 
 template <typename Conf, template <class> class ExecPolicy>
 domain_comm<Conf, ExecPolicy>::~domain_comm() {
+  finish_guards();
   MPI_Type_free(&MPI_PARTICLES);
   MPI_Type_free(&MPI_PHOTONS);
 
@@ -296,39 +202,32 @@ domain_comm<Conf, ExecPolicy>::resize_buffers(
     const typename Conf::grid_t &grid) const {
   Logger::print_debug("Resizing comm buffers");
   if (m_buffers_ready) return;
-  for (int i = 0; i < Conf::dim; i++) {
-    auto ext = extent_t<Conf::dim>{};
-    for (int j = 0; j < Conf::dim; j++) {
-      if (j == i)
-        ext[j] = grid.guard[j];
-      else
-        ext[j] = grid.dims[j];
-    }
-    ext.get_strides();
-    // ext_vec is a bundled 3-pack of send/recv buffer, used for vector fields;
-    // ext_vec2 is a 6-pack for the fused two-vector-field exchange
-    auto ext_vec = ext;
-    ext_vec[Conf::dim - 1] *= 3;
-    ext_vec.get_strides();
-    auto ext_vec2 = ext;
-    ext_vec2[Conf::dim - 1] *= 6;
-    ext_vec2.get_strides();
-
-    // One buffer per direction (index 2 * dim + di) so both directions of a
-    // dimension can be in flight concurrently
-    for (int di = 0; di < 2; di++) {
-      m_send_buffers.emplace_back(ext, ExecPolicy<Conf>::data_mem_type());
-      m_recv_buffers.emplace_back(ext, ExecPolicy<Conf>::data_mem_type());
-      m_send_vec_buffers.emplace_back(ext_vec,
-                                      ExecPolicy<Conf>::data_mem_type());
-      m_recv_vec_buffers.emplace_back(ext_vec,
-                                      ExecPolicy<Conf>::data_mem_type());
-      m_send_vec2_buffers.emplace_back(ext_vec2,
-                                       ExecPolicy<Conf>::data_mem_type());
-      m_recv_vec2_buffers.emplace_back(ext_vec2,
-                                       ExecPolicy<Conf>::data_mem_type());
+  size_t largest_slab = 0;
+  for (int dim = 0; dim < Conf::dim; ++dim) {
+    if (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
+        m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)
+      continue;
+    auto slab = grid.extent();
+    slab[dim] = grid.guard[dim];
+    largest_slab = std::max(largest_slab, size_t(slab.size()));
+  }
+  const size_t capacity = 2 * max_guard_components * largest_slab;
+  m_guard_send.set_memtype(ExecPolicy<Conf>::tmp_mem_type());
+  m_guard_recv.set_memtype(ExecPolicy<Conf>::tmp_mem_type());
+  m_guard_send.resize(capacity);
+  m_guard_recv.resize(capacity);
+#ifdef GPU_ENABLED
+  if constexpr (m_is_device && !use_cuda_mpi) {
+    if (capacity > 0) {
+      value_t* staging = nullptr;
+      GpuSafeCall(gpuMallocHost(reinterpret_cast<void**>(&staging),
+                                2 * capacity * sizeof(value_t)));
+      m_guard_staging = decltype(m_guard_staging)(staging, [](value_t* ptr) {
+        GpuSafeCall(gpuFreeHost(ptr));
+      });
     }
   }
+#endif
 
   size_t ptc_buffer_size =
       sim_env().params().template get_as<int64_t>("ptc_buffer_size", 100000l);
@@ -404,335 +303,103 @@ domain_comm<Conf, ExecPolicy>::resize_phase_space_buffers(
 
 template <typename Conf, template <class> class ExecPolicy>
 void
-domain_comm<Conf, ExecPolicy>::send_array_guard_cells_both_dirs(
-    typename Conf::multi_array_t &array, const typename Conf::grid_t &grid,
-    int dim, bool add) const {
-  if (dim < 0 || dim >= Conf::dim ||
-      (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
-       m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)) return;
-
-  int dest[2], origin[2];
-  index_t<Conf::dim> send_idx[2], recv_idx[2];
-  bool use_mpi[2];
-  MPI_Request reqs[4];
-  int nreq = 0;
-
-  for (int di = 0; di < 2; di++) {
-    int dir = (di == 0 ? -1 : 1);
-    int bi = 2 * dim + di;
-    dest[di] = (dir == -1 ? m_domain_info.neighbor_left[dim]
-                          : m_domain_info.neighbor_right[dim]);
-    origin[di] = (dir == -1 ? m_domain_info.neighbor_right[dim]
-                            : m_domain_info.neighbor_left[dim]);
-    send_idx[di] = index_t<Conf::dim>{};
-    send_idx[di][dim] =
-        dir == -1 ? (add ? 0 : grid.guard[dim])
-                  : grid.dims[dim] - (add ? 1 : 2) * grid.guard[dim];
-    recv_idx[di] = index_t<Conf::dim>{};
-    recv_idx[di][dim] = dir == -1 ? grid.dims[dim] - (add ? 2 : 1) * grid.guard[dim]
-                                 : (add ? grid.guard[dim] : 0);
-
-    if (dest[di] == m_cart_rank && origin[di] == m_cart_rank) {
-      // Single rank periodic in this dimension: direct in-array copy
-      use_mpi[di] = false;
-      detail::transfer_slab<Conf, ExecPolicy>(array, array, recv_idx[di], send_idx[di],
-                                              m_send_buffers[bi].extent(), add);
-    } else {
-      use_mpi[di] = true;
-      if (dest[di] != MPI_PROC_NULL)
-        detail::transfer_slab<Conf, ExecPolicy>(m_send_buffers[bi], array, {},
-                                                send_idx[di], m_send_buffers[bi].extent(), false);
-    }
+domain_comm<Conf, ExecPolicy>::finish_guards() const {
+  if (m_guard_pending) {
+    ExecPolicy<Conf>::sync_stream();
+    m_guard_pending = false;
   }
-  ExecPolicy<Conf>::sync_stream();
-
-  // Both directions in flight concurrently; the tag separates them in case
-  // both messages share a source (2 ranks periodic in this dimension).
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di]) continue;
-    int bi = 2 * dim + di;
-    auto send_ptr = m_send_buffers[bi].host_ptr();
-    auto recv_ptr = m_recv_buffers[bi].host_ptr();
-    if CONST_EXPR (m_is_device && use_cuda_mpi) {
-      send_ptr = m_send_buffers[bi].dev_ptr();
-      recv_ptr = m_recv_buffers[bi].dev_ptr();
-    }
-    if constexpr (m_is_device && !use_cuda_mpi)
-      if (dest[di] != MPI_PROC_NULL) m_send_buffers[bi].copy_to_host();
-    MPI_Irecv(recv_ptr, m_recv_buffers[bi].size(), m_scalar_type, origin[di],
-              di, m_cart, &reqs[nreq++]);
-    MPI_Isend(send_ptr, m_send_buffers[bi].size(), m_scalar_type, dest[di], di,
-              m_cart, &reqs[nreq++]);
-  }
-  if (nreq > 0) MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
-
-  bool unpacked = false;
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di] || origin[di] == MPI_PROC_NULL) continue;
-    int bi = 2 * dim + di;
-    if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-      m_recv_buffers[bi].copy_to_device();
-    }
-    detail::transfer_slab<Conf, ExecPolicy>(array, m_recv_buffers[bi], recv_idx[di], {},
-                                            m_recv_buffers[bi].extent(), add);
-    unpacked = true;
-  }
-  if (unpacked) ExecPolicy<Conf>::sync_stream();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
-domain_comm<Conf, ExecPolicy>::send_vector_field_guard_cells_both_dirs(
-    vector_field<Conf> &field, int dim) const {
-  if (dim < 0 || dim >= Conf::dim ||
-      (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
-       m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)) return;
+domain_comm<Conf, ExecPolicy>::exchange_guards(const guard_fields &fields,
+                                               bool add) const {
+  const auto &grid = fields.grid;
+  if (!m_buffers_ready) resize_buffers(grid);
+  const auto ext = grid.extent();
+  for (int dim = 0; dim < Conf::dim; ++dim) {
+    const int peer[2] = {m_domain_info.neighbor_left[dim],
+                         m_domain_info.neighbor_right[dim]};
+    if ((peer[0] == MPI_PROC_NULL && peer[1] == MPI_PROC_NULL) ||
+        !grid.guard[dim])
+      continue;
 
-  auto &grid = field.grid();
-  int dest[2], origin[2];
-  index_t<Conf::dim> send_idx[2], recv_idx[2];
-  bool use_mpi[2];
-  MPI_Request reqs[4];
-  int nreq = 0;
-
-  for (int di = 0; di < 2; di++) {
-    int dir = (di == 0 ? -1 : 1);
-    int bi = 2 * dim + di;
-    dest[di] = (dir == -1 ? m_domain_info.neighbor_left[dim]
-                          : m_domain_info.neighbor_right[dim]);
-    origin[di] = (dir == -1 ? m_domain_info.neighbor_right[dim]
-                            : m_domain_info.neighbor_left[dim]);
-    send_idx[di] = index_t<Conf::dim>{};
-    send_idx[di][dim] =
-        (dir == -1 ? grid.guard[dim] : grid.dims[dim] - 2 * grid.guard[dim]);
-    recv_idx[di] = index_t<Conf::dim>{};
-    recv_idx[di][dim] = (dir == -1 ? grid.dims[dim] - grid.guard[dim] : 0);
-
-    if (dest[di] == m_cart_rank && origin[di] == m_cart_rank) {
-      use_mpi[di] = false;
-      for (int n = 0; n < 3; n++) {
-        auto &array = field[n];
-        detail::transfer_slab<Conf, ExecPolicy>(array, array, recv_idx[di], send_idx[di],
-                                                m_send_buffers[bi].extent(), false);
-      }
-    } else {
-      use_mpi[di] = true;
-      if (dest[di] == MPI_PROC_NULL) continue;
-      detail::pack_vec_slab<Conf, ExecPolicy>(
-          m_send_vec_buffers[bi], field, send_idx[di],
-          m_send_buffers[bi].extent(), field[0].extent(),
-          m_send_vec_buffers[bi].extent());
+    const int width = grid.guard[dim], high = grid.dims[dim] - width;
+    auto slab = ext;
+    slab[dim] = width;
+    slab.get_strides();
+    const size_t count = size_t(fields.count) * slab.size();
+    if (count > m_guard_send.size() / 2)
+      throw std::length_error(
+          "Guard slab exceeds the configured grid workspace");
+    if (count > std::numeric_limits<int>::max())
+      throw std::length_error("Guard message exceeds MPI count range");
+    auto *send = m_is_device ? m_guard_send.dev_ptr() : m_guard_send.host_ptr();
+    auto *recv = m_is_device ? m_guard_recv.dev_ptr() : m_guard_recv.host_ptr();
+    auto *mpi_send = send;
+    auto *mpi_recv = recv;
+    if constexpr (m_is_device && !use_cuda_mpi) {
+      mpi_send = m_guard_staging.get();
+      mpi_recv = mpi_send + m_guard_send.size();
     }
-  }
-  // One sync covers the pack kernels of both directions
-  ExecPolicy<Conf>::sync_stream();
+    index_t<Conf::dim> src[2]{}, dst[2]{};
+    src[0][dim] = add ? 0 : width;
+    src[1][dim] = add ? high : high - width;
+    dst[0][dim] = add ? high - width : high;
+    dst[1][dim] = add ? width : 0;
 
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di]) continue;
-    int bi = 2 * dim + di;
-    auto send_ptr = m_send_vec_buffers[bi].host_ptr();
-    auto recv_ptr = m_recv_vec_buffers[bi].host_ptr();
-    if CONST_EXPR (m_is_device && use_cuda_mpi) {
-      send_ptr = m_send_vec_buffers[bi].dev_ptr();
-      recv_ptr = m_recv_vec_buffers[bi].dev_ptr();
-    } else {
-      if (dest[di] != MPI_PROC_NULL) m_send_vec_buffers[bi].copy_to_host();
+    if (peer[0] == m_cart_rank && peer[1] == m_cart_rank) {
+      for (int di = 0; di < 2; ++di)
+        detail::guard_slab<detail::slab_op::local, Conf, ExecPolicy>(
+            fields.components, fields.count, nullptr, ext, slab, src[di],
+            dst[di], add);
+      m_guard_pending = m_is_device;
+      continue;
     }
-    MPI_Irecv(recv_ptr, m_recv_vec_buffers[bi].size(), m_scalar_type,
-              origin[di], di, m_cart, &reqs[nreq++]);
-    MPI_Isend(send_ptr, m_send_vec_buffers[bi].size(), m_scalar_type, dest[di],
-              di, m_cart, &reqs[nreq++]);
-  }
-  if (nreq > 0) MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
 
-  bool unpacked = false;
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di] || origin[di] == MPI_PROC_NULL) continue;
-    int bi = 2 * dim + di;
-    if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-      m_recv_vec_buffers[bi].copy_to_device();
+    for (int di = 0; di < 2; ++di) {
+      if (peer[di] == MPI_PROC_NULL) continue;
+      const size_t offset = di * count;
+      detail::guard_slab<detail::slab_op::pack, Conf, ExecPolicy>(
+          fields.components, fields.count, send + offset, ext, slab, src[di],
+          {}, false);
+#ifdef GPU_ENABLED
+      if constexpr (m_is_device && !use_cuda_mpi)
+        GpuSafeCall(gpuMemcpyAsync(mpi_send + offset, send + offset,
+                                   count * sizeof(value_t),
+                                   gpuMemcpyDeviceToHost, 0));
+#endif
     }
-    detail::unpack_vec_slab<Conf, ExecPolicy>(
-        field, m_recv_vec_buffers[bi], recv_idx[di],
-        m_recv_buffers[bi].extent(), field[0].extent(),
-        m_recv_vec_buffers[bi].extent(), false);
-    unpacked = true;
+    // This fence orders BOTH outgoing packs and the previous axis/call's
+    // unpack (or pinned H2D copy) before MPI can reuse the receive buffer.
+    ExecPolicy<Conf>::sync_stream();
+    MPI_Request requests[4];
+    int nreq = 0;
+    for (int di = 0; di < 2; ++di)
+      if (peer[1 - di] != MPI_PROC_NULL)
+        MPI_Irecv(mpi_recv + di * count, int(count), m_scalar_type,
+                  peer[1 - di], di, m_cart, &requests[nreq++]);
+    for (int di = 0; di < 2; ++di)
+      if (peer[di] != MPI_PROC_NULL)
+        MPI_Isend(mpi_send + di * count, int(count), m_scalar_type, peer[di],
+                  di, m_cart, &requests[nreq++]);
+    MPI_Waitall(nreq, requests, MPI_STATUSES_IGNORE);
+    for (int di = 0; di < 2; ++di) {
+      if (peer[1 - di] == MPI_PROC_NULL) continue;
+      const size_t offset = di * count;
+#ifdef GPU_ENABLED
+      if constexpr (m_is_device && !use_cuda_mpi)
+        GpuSafeCall(gpuMemcpyAsync(recv + offset, mpi_recv + offset,
+                                   count * sizeof(value_t),
+                                   gpuMemcpyHostToDevice, 0));
+#endif
+      detail::guard_slab<detail::slab_op::unpack, Conf, ExecPolicy>(
+          fields.components, fields.count, recv + offset, ext, slab, {},
+          dst[di], add);
+    }
+    m_guard_pending = m_is_device;
   }
-  if (unpacked) ExecPolicy<Conf>::sync_stream();
 }
-
-template <typename Conf, template <class> class ExecPolicy>
-void
-domain_comm<Conf, ExecPolicy>::send_two_vector_fields_guard_cells_both_dirs(
-    vector_field<Conf> &field_a, vector_field<Conf> &field_b, int dim) const {
-  if (dim < 0 || dim >= Conf::dim ||
-      (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
-       m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)) return;
-
-  auto &grid = field_a.grid();
-  vector_field<Conf> *fields[2] = {&field_a, &field_b};
-  int dest[2], origin[2];
-  index_t<Conf::dim> send_idx[2], recv_idx[2];
-  bool use_mpi[2];
-  MPI_Request reqs[4];
-  int nreq = 0;
-
-  for (int di = 0; di < 2; di++) {
-    int dir = (di == 0 ? -1 : 1);
-    int bi = 2 * dim + di;
-    dest[di] = (dir == -1 ? m_domain_info.neighbor_left[dim]
-                          : m_domain_info.neighbor_right[dim]);
-    origin[di] = (dir == -1 ? m_domain_info.neighbor_right[dim]
-                            : m_domain_info.neighbor_left[dim]);
-    send_idx[di] = index_t<Conf::dim>{};
-    send_idx[di][dim] =
-        (dir == -1 ? grid.guard[dim] : grid.dims[dim] - 2 * grid.guard[dim]);
-    recv_idx[di] = index_t<Conf::dim>{};
-    recv_idx[di][dim] = (dir == -1 ? grid.dims[dim] - grid.guard[dim] : 0);
-
-    if (dest[di] == m_cart_rank && origin[di] == m_cart_rank) {
-      use_mpi[di] = false;
-      for (int f = 0; f < 2; f++) {
-        for (int n = 0; n < 3; n++) {
-          auto &array = (*fields[f])[n];
-          detail::transfer_slab<Conf, ExecPolicy>(array, array, recv_idx[di], send_idx[di],
-                                                m_send_buffers[bi].extent(), false);
-        }
-      }
-    } else {
-      use_mpi[di] = true;
-      if (dest[di] == MPI_PROC_NULL) continue;
-      detail::pack_vec2_slab<Conf, ExecPolicy>(
-          m_send_vec2_buffers[bi], field_a, field_b, send_idx[di],
-          m_send_buffers[bi].extent(), field_a[0].extent(),
-          m_send_vec2_buffers[bi].extent());
-    }
-  }
-  // One sync covers the pack kernels of both directions
-  ExecPolicy<Conf>::sync_stream();
-
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di]) continue;
-    int bi = 2 * dim + di;
-    auto send_ptr = m_send_vec2_buffers[bi].host_ptr();
-    auto recv_ptr = m_recv_vec2_buffers[bi].host_ptr();
-    if CONST_EXPR (m_is_device && use_cuda_mpi) {
-      send_ptr = m_send_vec2_buffers[bi].dev_ptr();
-      recv_ptr = m_recv_vec2_buffers[bi].dev_ptr();
-    } else {
-      if (dest[di] != MPI_PROC_NULL) m_send_vec2_buffers[bi].copy_to_host();
-    }
-    MPI_Irecv(recv_ptr, m_recv_vec2_buffers[bi].size(), m_scalar_type,
-              origin[di], di, m_cart, &reqs[nreq++]);
-    MPI_Isend(send_ptr, m_send_vec2_buffers[bi].size(), m_scalar_type,
-              dest[di], di, m_cart, &reqs[nreq++]);
-  }
-  if (nreq > 0) MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
-
-  bool unpacked = false;
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di] || origin[di] == MPI_PROC_NULL) continue;
-    int bi = 2 * dim + di;
-    if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-      m_recv_vec2_buffers[bi].copy_to_device();
-    }
-    detail::unpack_vec2_slab<Conf, ExecPolicy>(
-        field_a, field_b, m_recv_vec2_buffers[bi], recv_idx[di],
-        m_recv_buffers[bi].extent(), field_a[0].extent(),
-        m_recv_vec2_buffers[bi].extent());
-    unpacked = true;
-  }
-  if (unpacked) ExecPolicy<Conf>::sync_stream();
-}
-
-template <typename Conf, template <class> class ExecPolicy>
-void
-domain_comm<Conf, ExecPolicy>::send_add_vector_field_guard_cells_both_dirs(
-    vector_field<Conf> &field, int dim) const {
-  if (dim < 0 || dim >= Conf::dim ||
-      (m_domain_info.neighbor_left[dim] == MPI_PROC_NULL &&
-       m_domain_info.neighbor_right[dim] == MPI_PROC_NULL)) return;
-
-  auto &grid = field.grid();
-  int dest[2], origin[2];
-  index_t<Conf::dim> send_idx[2], recv_idx[2];
-  bool use_mpi[2];
-  MPI_Request reqs[4];
-  int nreq = 0;
-
-  for (int di = 0; di < 2; di++) {
-    int dir = (di == 0 ? -1 : 1);
-    int bi = 2 * dim + di;
-    dest[di] = (dir == -1 ? m_domain_info.neighbor_left[dim]
-                          : m_domain_info.neighbor_right[dim]);
-    origin[di] = (dir == -1 ? m_domain_info.neighbor_right[dim]
-                            : m_domain_info.neighbor_left[dim]);
-    send_idx[di] = index_t<Conf::dim>{};
-    send_idx[di][dim] = (dir == -1 ? 0 : grid.dims[dim] - grid.guard[dim]);
-    recv_idx[di] = index_t<Conf::dim>{};
-    recv_idx[di][dim] =
-        (dir == -1 ? grid.dims[dim] - 2 * grid.guard[dim] : grid.guard[dim]);
-
-    if (dest[di] == m_cart_rank && origin[di] == m_cart_rank) {
-      use_mpi[di] = false;
-      for (int n = 0; n < 3; n++) {
-        auto &array = field[n];
-        detail::transfer_slab<Conf, ExecPolicy>(array, array, recv_idx[di], send_idx[di],
-                                                m_send_buffers[bi].extent(), true);
-      }
-    } else {
-      use_mpi[di] = true;
-      if (dest[di] == MPI_PROC_NULL) continue;
-      detail::pack_vec_slab<Conf, ExecPolicy>(
-          m_send_vec_buffers[bi], field, send_idx[di],
-          m_send_buffers[bi].extent(), field[0].extent(),
-          m_send_vec_buffers[bi].extent());
-    }
-  }
-  // One sync covers the pack kernels of both directions
-  ExecPolicy<Conf>::sync_stream();
-
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di]) continue;
-    int bi = 2 * dim + di;
-    auto send_ptr = m_send_vec_buffers[bi].host_ptr();
-    auto recv_ptr = m_recv_vec_buffers[bi].host_ptr();
-    if CONST_EXPR (m_is_device && use_cuda_mpi) {
-      send_ptr = m_send_vec_buffers[bi].dev_ptr();
-      recv_ptr = m_recv_vec_buffers[bi].dev_ptr();
-    } else {
-      if (dest[di] != MPI_PROC_NULL) m_send_vec_buffers[bi].copy_to_host();
-    }
-    MPI_Irecv(recv_ptr, m_recv_vec_buffers[bi].size(), m_scalar_type,
-              origin[di], di, m_cart, &reqs[nreq++]);
-    MPI_Isend(send_ptr, m_send_vec_buffers[bi].size(), m_scalar_type, dest[di],
-              di, m_cart, &reqs[nreq++]);
-  }
-  if (nreq > 0) MPI_Waitall(nreq, reqs, MPI_STATUSES_IGNORE);
-
-  bool unpacked = false;
-  for (int di = 0; di < 2; di++) {
-    if (!use_mpi[di] || origin[di] == MPI_PROC_NULL) continue;
-    int bi = 2 * dim + di;
-    if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-      m_recv_vec_buffers[bi].copy_to_device();
-    }
-    detail::unpack_vec_slab<Conf, ExecPolicy>(
-        field, m_recv_vec_buffers[bi], recv_idx[di],
-        m_recv_buffers[bi].extent(), field[0].extent(),
-        m_recv_vec_buffers[bi].extent(), true);
-    unpacked = true;
-  }
-  if (unpacked) ExecPolicy<Conf>::sync_stream();
-}
-
-// template <typename Conf, template <class> class ExecPolicy>
-// template <int Dim>
-// void
-// domain_comm<Conf, ExecPolicy>::send_phase_space(
-//     phase_space<Conf, Dim> &data, const grid_t<Conf> &grid) const {
-
-// }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
@@ -807,182 +474,156 @@ domain_comm<Conf, ExecPolicy>::send_phase_space_single_direction(
 
 template <typename Conf, template <class> class ExecPolicy>
 void
-domain_comm<Conf, ExecPolicy>::send_guard_cells(
-    vector_field<Conf> &field) const {
-  if (!m_buffers_ready) resize_buffers(field.grid());
-  for (int d = 0; d < Conf::dim; d++) {
-    send_vector_field_guard_cells_both_dirs(field, d);
-  }
+domain_comm<Conf, ExecPolicy>::send_guard_cells_on_stream(
+    const guard_fields &group) const {
+  exchange_guards(group, false);
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_guard_cells(
-    vector_field<Conf> &field_a, vector_field<Conf> &field_b) const {
-  if (!m_buffers_ready) resize_buffers(field_a.grid());
-  for (int d = 0; d < Conf::dim; d++) {
-    send_two_vector_fields_guard_cells_both_dirs(field_a, field_b, d);
-  }
+    const guard_fields &group) const {
+  exchange_guards(group, false);
+  finish_guards();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_guard_cells(
     scalar_field<Conf> &field) const {
-  if (!m_buffers_ready) resize_buffers(field.grid());
   send_guard_cells(field[0], field.grid());
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_guard_cells(
-    typename Conf::multi_array_t &array,
-    const typename Conf::grid_t &grid) const {
-  for (int d = 0; d < Conf::dim; d++) {
-    send_array_guard_cells_both_dirs(array, grid, d);
-  }
+    vector_field<Conf> &field) const {
+  send_guard_cells(guard_fields(field));
+}
+
+template <typename Conf, template <class> class ExecPolicy>
+void
+domain_comm<Conf, ExecPolicy>::send_guard_cells(
+    typename Conf::multi_array_t &a, const typename Conf::grid_t &grid) const {
+  send_guard_cells(guard_fields(a, grid));
+}
+
+template <typename Conf, template <class> class ExecPolicy>
+void
+domain_comm<Conf, ExecPolicy>::send_guard_cells(vector_field<Conf> &a,
+                                                vector_field<Conf> &b) const {
+  guard_fields fields(a);
+  fields.append(b);
+  send_guard_cells(fields);
+}
+
+template <typename Conf, template <class> class ExecPolicy>
+void
+domain_comm<Conf, ExecPolicy>::send_add_guard_cells_on_stream(
+    const guard_fields &group) const {
+  exchange_guards(group, true);
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_add_guard_cells(
-    vector_field<Conf> &field) const {
-  if (!m_buffers_ready) resize_buffers(field.grid());
-  for (int d = 0; d < Conf::dim; d++) {
-    send_add_vector_field_guard_cells_both_dirs(field, d);
-  }
+    const guard_fields &group) const {
+  exchange_guards(group, true);
+  finish_guards();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_add_guard_cells(
     scalar_field<Conf> &field) const {
-  if (!m_buffers_ready) resize_buffers(field.grid());
   send_add_guard_cells(field[0], field.grid());
 }
 
 template <typename Conf, template <class> class ExecPolicy>
 void
 domain_comm<Conf, ExecPolicy>::send_add_guard_cells(
-    typename Conf::multi_array_t &array,
-    const typename Conf::grid_t &grid) const {
-  for (int d = 0; d < Conf::dim; d++) {
-    send_array_guard_cells_both_dirs(array, grid, d, true);
-  }
+    vector_field<Conf> &field) const {
+  send_add_guard_cells(guard_fields(field));
 }
 
+template <typename Conf, template <class> class ExecPolicy>
+void
+domain_comm<Conf, ExecPolicy>::send_add_guard_cells(
+    typename Conf::multi_array_t &a, const typename Conf::grid_t &grid) const {
+  send_add_guard_cells(guard_fields(a, grid));
+}
+
+// At each axis, distinct transverse zones append into distinct receive
+// buffers. Post them together; finish one side before appending the other
+// so the original particle order and the next axis's forwarding are exact.
 template <typename Conf, template <class> class ExecPolicy>
 template <typename SingleType>
-void
-domain_comm<Conf, ExecPolicy>::send_particle_array(
-    std::vector<buffer<SingleType>> &buffers, buffer<int> &buf_nums,
-    const std::vector<int> &buf_send_idx, const std::vector<int> &buf_recv_idx,
-    int src, int dst, std::vector<MPI_Request> &req_send,
-    std::vector<MPI_Request> &req_recv,
-    std::vector<MPI_Status> &stat_recv) const {
-  // Logger::print_debug("Sending particle array in batch of {}",
-  // buf_send_idx.size());
-  for (int i = 0; i < buf_send_idx.size(); i++) {
-    auto &send_buffer = buffers[buf_send_idx[i]];
-    auto &recv_buffer = buffers[buf_recv_idx[i]];
-
-    auto send_ptr = send_buffer.host_ptr();
-    auto recv_ptr = recv_buffer.host_ptr() + buf_nums[buf_recv_idx[i]];
-    if CONST_EXPR (m_is_device && use_cuda_mpi) {
-      send_ptr = send_buffer.dev_ptr();
-      recv_ptr = recv_buffer.dev_ptr() + buf_nums[buf_recv_idx[i]];
-    } else {
-      send_buffer.copy_to_host();
-    }
-
-    if (src == dst && src == m_cart_rank) {
-      if CONST_EXPR (m_is_device && use_cuda_mpi) {
+bool
+domain_comm<Conf, ExecPolicy>::exchange_particle_slabs(
+    std::vector<buffer<SingleType>> &buffers, buffer<int> &counts, int stride,
+    int lanes, int side, int source, int dest) const {
+  MPI_Request requests[18];  // At most 9 transverse zones in 3D.
+  MPI_Status statuses[18];
+  int nrecv = 0, nsent = 0;
+  bool copied_on_stream = false;
+  auto middle = [=](int lane) {
+    return lane * 3 * stride + (3 * stride - 1) / 2;
+  };
+  auto ptr = [](buffer<SingleType> &buf) {
+    if constexpr (m_is_device && use_cuda_mpi)
+      return buf.dev_ptr();
+    else
+      return buf.host_ptr();
+  };
+  auto bytes = [](size_t n) {
+    if (n > size_t(std::numeric_limits<int>::max()) / sizeof(SingleType))
+      throw std::length_error("Particle message exceeds MPI count range");
+    return int(n * sizeof(SingleType));
+  };
+  if (source == m_cart_rank && dest == m_cart_rank) {
+    for (int i = 0; i < lanes; ++i) {
+      int to = middle(i), from = to + side * stride;
+      if (counts[from] == 0) continue;
+      if (size_t(counts[to]) + counts[from] > buffers[to].size())
+        throw std::length_error("Particle receive buffer too small");
+      if constexpr (m_is_device && use_cuda_mpi) {
 #ifdef GPU_ENABLED
-        gpuMemcpy(recv_ptr, send_ptr,
-                  buf_nums[buf_send_idx[i]] * sizeof(send_buffer[0]),
-                  gpuMemcpyDeviceToDevice);
+        GpuSafeCall(gpuMemcpyAsync(ptr(buffers[to]) + counts[to],
+                                   ptr(buffers[from]), bytes(counts[from]),
+                                   gpuMemcpyDeviceToDevice, 0));
+        copied_on_stream = true;
 #endif
-        // ptr_copy(typename ExecPolicy<Conf>::exec_tag{}, send_ptr, recv_ptr,
-        //          buf_nums[buf_send_idx[i]] * sizeof(send_buffer[0]), 0, 0);
       } else {
-        std::copy_n(send_ptr, buf_nums[buf_send_idx[i]], recv_ptr);
+        std::copy_n(ptr(buffers[from]), counts[from],
+                    ptr(buffers[to]) + counts[to]);
       }
-      buf_nums[buf_recv_idx[i]] += buf_nums[buf_send_idx[i]];
-    } else {
-      // Logger::print_debug_all("Sending particle array from rank {} to rank {}", src, dst);
-      MPI_Sendrecv(send_ptr, buf_nums[buf_send_idx[i]] * sizeof(send_buffer[0]),
-                   MPI_BYTE, dst, i, recv_ptr,
-                   recv_buffer.size() * sizeof(send_buffer[0]), MPI_BYTE, src,
-                   i, m_cart, &stat_recv[i]);
-      int num_recved = 0;
-      MPI_Get_count(&stat_recv[i], MPI_BYTE, &num_recved);
-      buf_nums[buf_recv_idx[i]] += num_recved / sizeof(recv_buffer[0]);
+      counts[to] += counts[from];
+    }
+  } else {
+    if (source != MPI_PROC_NULL) {
+      for (int i = 0; i < lanes; ++i) {
+        int to = middle(i);
+        MPI_Irecv(ptr(buffers[to]) + counts[to],
+                  bytes(buffers[to].size() - counts[to]), MPI_BYTE, source, i,
+                  m_cart, &requests[nrecv++]);
+      }
+    }
+    if (dest != MPI_PROC_NULL) {
+      for (int i = 0; i < lanes; ++i) {
+        int from = middle(i) + side * stride;
+        MPI_Isend(ptr(buffers[from]), bytes(counts[from]), MPI_BYTE, dest, i,
+                  m_cart, &requests[nrecv + nsent++]);
+      }
+    }
+    if (nrecv + nsent) MPI_Waitall(nrecv + nsent, requests, statuses);
+    for (int i = 0; i < nrecv; ++i) {
+      int received;
+      MPI_Get_count(&statuses[i], MPI_BYTE, &received);
+      counts[middle(i)] += received / sizeof(SingleType);
     }
   }
-
-  //   for (int i = 0; i < buf_recv_idx.size(); i++) {
-  //     auto &recv_buffer = buffers[buf_recv_idx[i]];
-  //     if (src != dst || src != m_rank) {
-  //     // if (true) {
-  //       int num_recved = 0;
-  //       MPI_Wait(&req_recv[i], &stat_recv[i]);
-  //       MPI_Get_count(&stat_recv[i], MPI_BYTE, &num_recved);
-  //       buf_nums[buf_recv_idx[i]] += num_recved / sizeof(recv_buffer[0]);
-  //       // Logger::print_debug_all("recved is {}, buf_num + {}", num_recved,
-  //       num_recved / sizeof(recv_buffer[0]));
-  //     }
-  // #if CUDA_ENABLED &&                                              \
-//     (!USE_CUDA_AWARE_MPI || !defined(MPIX_CUDA_AWARE_SUPPORT) || \
-//      !MPIX_CUDA_AWARE_SUPPORT)
-  //     recv_buffer.copy_to_device();
-  // #endif
-  //   }
-  for (int i = 0; i < buf_recv_idx.size(); i++) {
-    buf_nums[buf_send_idx[i]] = 0;
-  }
-}
-
-template <typename Conf, template <class> class ExecPolicy>
-template <typename T>
-void
-domain_comm<Conf, ExecPolicy>::send_particle_array(
-    T &send_buffer, int &send_num, T &recv_buffer, int &recv_num, int src,
-    int dst, int tag, MPI_Request *send_req, MPI_Request *recv_req,
-    MPI_Status *recv_stat) const {
-  int recv_offset = recv_num;
-
-  auto send_ptr = send_buffer.host_ptr();
-  auto recv_ptr = recv_buffer.host_ptr();
-  if CONST_EXPR (m_is_device && use_cuda_mpi) {
-    send_ptr = send_buffer.dev_ptr();
-    recv_ptr = recv_buffer.dev_ptr() + recv_offset;
-  } else {
-    send_buffer.copy_to_host();
-  }
-
-  // Logger::print_debug_all("Send count is {}, send size is {}, recv_size is {}", send_num,
-  //                       send_num * sizeof(send_buffer[0]),
-  //                       recv_buffer.size() * sizeof(recv_buffer[0]));
-  MPI_Sendrecv(send_ptr, send_num * sizeof(send_buffer[0]), MPI_BYTE, dst, tag,
-               recv_ptr, recv_buffer.size() * sizeof(recv_buffer[0]), MPI_BYTE,
-               src, tag, m_cart, recv_stat);
-
-  int num_recved = 0;
-  MPI_Get_count(recv_stat, MPI_BYTE, &num_recved);
-  // MPI_Get_count(recv_stat, MPI_Helper::get_mpi_datatype(recv_ptr[0]),
-  // &num_recved);
-  // Logger::print_debug_all("Rank {} received {}", m_rank,
-  // num_recved);
-  recv_num = recv_offset + num_recved / sizeof(recv_buffer[0]);
-
-  // MPI_Barrier(m_cart);
-
-  if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-    recv_buffer.copy_to_device();
-  }
-  // }
-  // send_buffer.set_num(0);
-  send_num = 0;
+  for (int i = 0; i < lanes; ++i) counts[middle(i) + side * stride] = 0;
+  return copied_on_stream;
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -1005,118 +646,35 @@ domain_comm<Conf, ExecPolicy>::send_particles_impl(
   // timer::show_duration_since_stamp("Coping to comm buffers", "ms",
   // "copy_comm");
 
-  // Define the central zone and number of send_recv in x direction
-  int central = 13;
-  int num_send_x = 9;
-  if (Conf::dim == 2) {
-    central = 4;
-    num_send_x = 3;
-  } else if (Conf::dim == 1) {
-    central = 1;
-    num_send_x = 1;
+  const int zones = static_cast<int>(buffers.size());
+  const int central = zones / 2;
+  // After packing, all forwarding is on the MPI side. In staged mode,
+  // copying a transverse zone back from the device between axes would
+  // overwrite particles just received from the preceding axis.
+  if constexpr (m_is_device && !use_cuda_mpi) {
+    for (int i = 0; i < zones; ++i)
+      if (buf_nums[i]) buffers[i].copy_to_host(0, buf_nums[i]);
   }
-
-  std::vector<MPI_Request> req_send(num_send_x);
-  std::vector<MPI_Request> req_recv(num_send_x);
-  std::vector<MPI_Status> stat_recv(num_send_x);
-  std::vector<int> vec_buf_send_x(num_send_x);
-  std::vector<int> vec_buf_recv_x(num_send_x);
-  // Send left in x
-  for (int i = 0; i < num_send_x; i++) {
-    vec_buf_send_x[i] = i * 3;
-    vec_buf_recv_x[i] = i * 3 + 1;
-    // int buf_send = i * 3;
-    // int buf_recv = i * 3 + 1;
-    // send_particle_array(buffers[buf_send], buf_nums[buf_send],
-    //                     buffers[buf_recv], buf_nums[buf_recv],
-    //                     m_domain_info.neighbor_right[0],
-    //                     m_domain_info.neighbor_left[0], i, &req_send[i],
-    //                     &req_recv[i], &stat_recv[i]);
-  }
-  send_particle_array(buffers, buf_nums, vec_buf_send_x, vec_buf_recv_x,
-                      m_domain_info.neighbor_right[0],
-                      m_domain_info.neighbor_left[0], req_send, req_recv,
-                      stat_recv);
-  // Send right in x
-  for (int i = 0; i < num_send_x; i++) {
-    vec_buf_send_x[i] = i * 3 + 2;
-    vec_buf_recv_x[i] = i * 3 + 1;
-    // int buf_send = i * 3 + 2;
-    // int buf_recv = i * 3 + 1;
-    // send_particle_array(buffers[buf_send], buf_nums[buf_send],
-    //                     buffers[buf_recv], buf_nums[buf_recv],
-    //                     m_domain_info.neighbor_left[0],
-    //                     m_domain_info.neighbor_right[0], i, &req_send[i],
-    //                     &req_recv[i], &stat_recv[i]);
-  }
-  send_particle_array(buffers, buf_nums, vec_buf_send_x, vec_buf_recv_x,
-                      m_domain_info.neighbor_left[0],
-                      m_domain_info.neighbor_right[0], req_send, req_recv,
-                      stat_recv);
-
-  // Send in y direction next
-  if CONST_EXPR (Conf::dim >= 2) {
-    int num_send_y = (Conf::dim == 2 ? 1 : 3);
-    // if (Conf::dim == 2) num_send_y = 1;
-    std::vector<int> vec_buf_send_y(num_send_y);
-    std::vector<int> vec_buf_recv_y(num_send_y);
-    // Send left in y
-    for (int i = 0; i < num_send_y; i++) {
-      vec_buf_send_y[i] = 1 + i * 9;
-      vec_buf_recv_y[i] = 1 + 3 + i * 9;
-      // int buf_send = 1 + i * 9;
-      // int buf_recv = 1 + 3 + i * 9;
-      // send_particle_array(buffers[buf_send], buf_nums[buf_send],
-      //                     buffers[buf_recv], buf_nums[buf_recv],
-      //                     m_domain_info.neighbor_right[1],
-      //                     m_domain_info.neighbor_left[1], i, &req_send[i],
-      //                     &req_recv[i], &stat_recv[i]);
+  int stride = 1;
+  bool copied_on_stream = false;
+  for (int dim = 0; dim < Conf::dim; ++dim, stride *= 3) {
+    const int lanes = zones / (3 * stride);
+    const auto left = m_domain_info.neighbor_left[dim];
+    const auto right = m_domain_info.neighbor_right[dim];
+    // A singleton periodic axis forwards locally on stream zero. Complete
+    // those copies before MPI reads the forwarded particles on a later axis.
+    if (copied_on_stream && (left != m_cart_rank || right != m_cart_rank)) {
+      ExecPolicy<Conf>::sync_stream();
+      copied_on_stream = false;
     }
-    send_particle_array(buffers, buf_nums, vec_buf_send_y, vec_buf_recv_y,
-                        m_domain_info.neighbor_right[1],
-                        m_domain_info.neighbor_left[1], req_send, req_recv,
-                        stat_recv);
-
-    // Send right in y
-    for (int i = 0; i < num_send_y; i++) {
-      vec_buf_send_y[i] = 1 + 6 + i * 9;
-      vec_buf_recv_y[i] = 1 + 3 + i * 9;
-      // int buf_send = 1 + 6 + i * 9;
-      // int buf_recv = 1 + 3 + i * 9;
-      // send_particle_array(buffers[buf_send], buf_nums[buf_send],
-      //                     buffers[buf_recv], buf_nums[buf_recv],
-      //                     m_domain_info.neighbor_left[1],
-      //                     m_domain_info.neighbor_right[1], i, &req_send[i],
-      //                     &req_recv[i], &stat_recv[i]);
-    }
-    send_particle_array(buffers, buf_nums, vec_buf_send_y, vec_buf_recv_y,
-                        m_domain_info.neighbor_left[1],
-                        m_domain_info.neighbor_right[1], req_send, req_recv,
-                        stat_recv);
-
-    // Finally send z direction
-    if CONST_EXPR (Conf::dim == 3) {
-      // Send left in z
-      int buf_send = 4;
-      int buf_recv = 13;
-      send_particle_array(buffers[buf_send], buf_nums[buf_send],
-                          buffers[buf_recv], buf_nums[buf_recv],
-                          m_domain_info.neighbor_right[2],
-                          m_domain_info.neighbor_left[2], 13, &req_send[0],
-                          &req_recv[0], &stat_recv[0]);
-      // Send right in z
-      buf_send = 22;
-      send_particle_array(buffers[buf_send], buf_nums[buf_send],
-                          buffers[buf_recv], buf_nums[buf_recv],
-                          m_domain_info.neighbor_left[2],
-                          m_domain_info.neighbor_right[2], 13, &req_send[0],
-                          &req_recv[0], &stat_recv[0]);
-    }
+    copied_on_stream |= exchange_particle_slabs(buffers, buf_nums, stride,
+                                                lanes, -1, right, left);
+    copied_on_stream |= exchange_particle_slabs(buffers, buf_nums, stride,
+                                                lanes, 1, left, right);
   }
-
-  // Copy the central recv buffer into the main array
-  if CONST_EXPR (m_is_device && !use_cuda_mpi) {
-    buffers[central].copy_to_device();
+  if constexpr (m_is_device && !use_cuda_mpi) {
+    if (buf_nums[central])
+      buffers[central].copy_to_device(0, buf_nums[central]);
   }
   // ptc.copy_from(buffers[central], buffers[central].number(), 0,
   // ptc.number());

@@ -62,6 +62,8 @@ class ptc_updater : public system_t {
   void filter_current(int num_times, uint32_t step);
 
  protected:
+  typename domain_comm<Conf, ExecPolicy>::guard_fields deposited_fields(
+      bool include_charge);
   void push_particles(value_t dt, uint32_t step, size_t begin, size_t end);
 
   // Policy objects

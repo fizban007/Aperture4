@@ -920,7 +920,9 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
   // Communicate if necessary. B and D are fused into a single message per
   // direction to halve the exchange count.
   if (this->m_comm != nullptr) {
-    this->m_comm->send_guard_cells(*m_tmpB, *m_tmpD);
+    typename domain_comm<Conf, ExecPolicy>::guard_fields fields(*m_tmpB);
+    fields.append(*m_tmpD);
+    this->m_comm->send_guard_cells_on_stream(fields);
   }
 
   boundary_conditions(*m_tmpD, *m_tmpB);
@@ -959,7 +961,9 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
 
     // Communicate the result (B and D fused into one message per direction)
     if (this->m_comm != nullptr) {
-      this->m_comm->send_guard_cells(nextB, nextD);
+      typename domain_comm<Conf, ExecPolicy>::guard_fields fields(nextB);
+      fields.append(nextD);
+      this->m_comm->send_guard_cells_on_stream(fields);
     }
 
     boundary_conditions(nextD, nextB);
@@ -1564,8 +1568,9 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_divs_e_b() {
   }
   ExecPolicy<Conf>::sync_stream();
   if (this->m_comm != nullptr) {
-    this->m_comm->send_guard_cells(*(this->divB));
-    this->m_comm->send_guard_cells(*(this->divE));
+    typename domain_comm<Conf, ExecPolicy>::guard_fields fields(*this->divB);
+    fields.append(*this->divE);
+    this->m_comm->send_guard_cells(fields);
   }
 }
 

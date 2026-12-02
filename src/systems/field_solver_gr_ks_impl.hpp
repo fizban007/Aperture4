@@ -541,8 +541,9 @@ field_solver<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
 
   // Communicate if necessary
   if (this->m_comm != nullptr) {
-    this->m_comm->send_guard_cells(*m_tmpB);
-    this->m_comm->send_guard_cells(*m_tmpD);
+    typename domain_comm<Conf, ExecPolicy>::guard_fields fields(*m_tmpB);
+    fields.append(*m_tmpD);
+    this->m_comm->send_guard_cells_on_stream(fields);
   }
 
   boundary_conditions(*m_tmpD, *m_tmpB);
@@ -567,8 +568,9 @@ field_solver<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
 
     // Communicate the result
     if (this->m_comm != nullptr) {
-      this->m_comm->send_guard_cells(*m_tmpB);
-      this->m_comm->send_guard_cells(*m_tmpD);
+      typename domain_comm<Conf, ExecPolicy>::guard_fields fields(*m_tmpB);
+      fields.append(*m_tmpD);
+      this->m_comm->send_guard_cells_on_stream(fields);
     }
 
     boundary_conditions(*m_tmpD, *m_tmpB);
@@ -735,8 +737,9 @@ field_solver<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_divs_e_b() {
       }, this->E, this->B, this->divE, this->divB, m_ks_grid.get_grid_ptrs());
   ExecPolicy<Conf>::sync();
   if (this->m_comm != nullptr) {
-    this->m_comm->send_guard_cells(*(this->divB));
-    this->m_comm->send_guard_cells(*(this->divE));
+    typename domain_comm<Conf, ExecPolicy>::guard_fields fields(*this->divB);
+    fields.append(*this->divE);
+    this->m_comm->send_guard_cells(fields);
   }
 }
 

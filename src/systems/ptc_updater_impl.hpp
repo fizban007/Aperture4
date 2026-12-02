@@ -29,6 +29,9 @@
 
 namespace Aperture {
 
+template <class Conf>
+class coord_policy_gr_ks_sph;
+
 template <typename Conf, template <class> class ExecPolicy,
           template <class> class CoordPolicy,
           template <class> class PhysicsPolicy>
@@ -186,6 +189,21 @@ CREATE_MEMBER_FUNC_CALL(clear_excluded_ptc);
 template <typename Conf, template <class> class ExecPolicy,
           template <class> class CoordPolicy,
           template <class> class PhysicsPolicy>
+auto
+ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::deposited_fields(
+    bool include_charge) ->
+    typename domain_comm<Conf, ExecPolicy>::guard_fields {
+  typename domain_comm<Conf, ExecPolicy>::guard_fields fields(*J);
+  if (include_charge) {
+    fields.append(*rho_total);
+    for (int sp = 0; sp < Rho.size(); ++sp) fields.append(*Rho[sp]);
+  }
+  return fields;
+}
+
+template <typename Conf, template <class> class ExecPolicy,
+          template <class> class CoordPolicy,
+          template <class> class PhysicsPolicy>
 void
 ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update(
     double dt, uint32_t step) {
@@ -210,20 +228,19 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update(
   traits::call_update_if_exists(*m_phys_policy, ExecPolicy<Conf>{});
 
   // timer::stamp();
-  // Communicate deposited current and charge densities
-  if (m_comm != nullptr) {
-    m_comm->send_add_guard_cells(*J);
-    m_comm->send_guard_cells(*J);
-    // rho_total and Rho are only deposited when step % rho_interval == 0, so
-    // there is nothing to communicate on other steps
-    if (step % m_rho_interval == 0) {
-      m_comm->send_add_guard_cells(*rho_total);
-      m_comm->send_guard_cells(*rho_total);
-      for (uint32_t i = 0; i < Rho.size(); i++) {
-        m_comm->send_add_guard_cells(*(Rho[i]));
-        m_comm->send_guard_cells(*(Rho[i]));
-      }
-    }
+  const bool deposit_rho = step % m_rho_interval == 0;
+  // The KS photon geodesic reads only the metric and its own particles.
+  // Its density can therefore travel with the freshly deposited charges.
+  const bool group_photons =
+      Conf::dim == 2 &&
+      std::is_same_v<CoordPolicy<Conf>, coord_policy_gr_ks_sph<Conf>> &&
+      ph != nullptr && deposit_rho && m_comm && m_comm->size() > 1;
+  if (group_photons) update_photons(dt, step);
+  if (m_comm) {
+    auto fields = deposited_fields(deposit_rho);
+    if (group_photons) fields.append(*rho_ph);
+    m_comm->send_add_guard_cells_on_stream(fields);
+    m_comm->send_guard_cells_on_stream(fields);
   }
   // timer::show_duration_since_stamp("commJRho", "ms");
 
@@ -245,14 +262,14 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::update(
   // Also move photons if the data component exists
   if (ph != nullptr) {
     Logger::print_detail("Moving {} photons", ph->number());
-    update_photons(dt, step);
+    if (!group_photons) update_photons(dt, step);
 
     if (m_comm != nullptr) {
       m_comm->send_particles(*ph, m_grid);
     }
-    if (step % m_rho_interval == 0) {
-      m_comm->send_add_guard_cells(*rho_ph);
-      m_comm->send_guard_cells(*rho_ph);
+    if (m_comm && deposit_rho && !group_photons) {
+      m_comm->send_add_guard_cells_on_stream(*rho_ph);
+      m_comm->send_guard_cells_on_stream(*rho_ph);
     }
   }
 
@@ -748,6 +765,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::filter_current(
   }
   int batch = (min_guard >= 3) ? 2 : 1;
 
+  auto fields = deposited_fields(filter_rho);
   for (int i = 0; i < num_times; i++) {
     bool do_exchange = ((i + 1) % batch == 0) || (i == num_times - 1);
     int extend = do_exchange ? 0 : 1;
@@ -763,15 +781,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::filter_current(
       }
     }
 
-    if (do_exchange && m_comm != nullptr) {
-      m_comm->send_guard_cells(*J);
-      if (filter_rho) {
-        m_comm->send_guard_cells(*rho_total);
-        for (int sp = 0; sp < m_num_species; sp++) {
-          m_comm->send_guard_cells(*Rho[sp]);
-        }
-      }
-    }
+    if (do_exchange && m_comm) m_comm->send_guard_cells_on_stream(fields);
   }
 }
 

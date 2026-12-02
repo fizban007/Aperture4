@@ -21,6 +21,9 @@
 #include "core/domain_info.h"
 #include "core/particles.h"
 #include "data/fields.h"
+#include <memory>
+#include <limits>
+#include <stdexcept>
 
 #include "data/phase_space_vlasov.hpp"
 
@@ -39,6 +42,54 @@ class domain_comm : public system_t {
  public:
   static std::string name() { return "domain_comm"; }
   using exec_tag = typename ExecPolicy<Conf>::exec_tag;
+
+  using multi_array_t = typename Conf::multi_array_t;
+  using value_t = typename Conf::value_t;
+  // J, total charge, all charged species, and photon density.
+  static constexpr int max_guard_components = 5 + max_ptc_types;
+  struct component_ptrs {
+    value_t* ptr[max_guard_components]{};
+  };
+
+  class guard_fields {
+   public:
+    template <int N>
+    guard_fields(field_t<N, Conf>& f) : grid(f.grid()) {
+      append(f);
+    }
+    guard_fields(multi_array_t& a, const typename Conf::grid_t& g) : grid(g) {
+      append_array(a);
+    }
+    template <int N>
+    void append(field_t<N, Conf>& f) {
+      for (int d = 0; d < Conf::dim; ++d)
+        if (f.grid().guard[d] != grid.guard[d] ||
+            f.grid().dims[d] != grid.dims[d])
+          throw std::invalid_argument("Incompatible grids in guard exchange");
+      for (int c = 0; c < N; ++c) append_array(f[c]);
+    }
+
+   private:
+    friend class domain_comm;
+    const typename Conf::grid_t& grid;
+    component_ptrs components;
+    int count = 0;
+    void append_array(multi_array_t& a) {
+      if (count == max_guard_components)
+        throw std::length_error("Too many components in guard exchange");
+      if constexpr (std::is_same_v<exec_tag, exec_tags::device>)
+        components.ptr[count++] = a.dev_ptr();
+      else
+        components.ptr[count++] = a.host_ptr();
+    }
+  };
+
+  // MPI is complete on return. Device unpack is ordered on the execution
+  // stream; a host reader or another stream must synchronize before use.
+  void send_guard_cells_on_stream(const guard_fields& fields) const;
+  void send_add_guard_cells_on_stream(const guard_fields& fields) const;
+  void send_guard_cells(const guard_fields& fields) const;
+  void send_add_guard_cells(const guard_fields& fields) const;
 
   // domain_comm(sim_environment& env);
   domain_comm(int* argc = nullptr, char*** argv = nullptr);
@@ -108,21 +159,10 @@ class domain_comm : public system_t {
   // Communication buffers. These buffers are declared mutable because we want
   // to use a const domain_comm reference to invoke communications, but
   // communication will necessarily need to modify these buffers.
-  typedef typename Conf::multi_array_t multi_array_t;
-  typedef typename Conf::value_t value_t;
-
-  // Guard-cell exchange buffers, one per (dim, direction) pair, indexed as
-  // 2 * dim + di with di = 0 (left) or 1 (right). Separate per-direction
-  // buffers allow both directions of a dimension to be exchanged concurrently
-  // with nonblocking sends. The vec buffers bundle 3 field components; the
-  // vec2 buffers bundle 6 (two vector fields fused into one message).
-  mutable std::vector<multi_array_t> m_send_buffers;
-  mutable std::vector<multi_array_t> m_recv_buffers;
-  mutable std::vector<multi_array_t> m_send_vec_buffers;
-  mutable std::vector<multi_array_t> m_recv_vec_buffers;
-  mutable std::vector<multi_array_t> m_send_vec2_buffers;
-  mutable std::vector<multi_array_t> m_recv_vec2_buffers;
-
+  mutable buffer<value_t> m_guard_send, m_guard_recv;
+  // Send and receive slabs occupy consecutive halves of one pinned allocation.
+  mutable std::unique_ptr<value_t, void (*)(value_t*)> m_guard_staging{nullptr, nullptr};
+  mutable bool m_guard_pending = false;
   mutable std::vector<multi_array<value_t, Conf::dim + 1>> m_phase_space_send_buffers1d;
   mutable std::vector<multi_array<value_t, Conf::dim + 1>> m_phase_space_recv_buffers1d;
   mutable std::vector<multi_array<value_t, Conf::dim + 2>> m_phase_space_send_buffers2d;
@@ -141,36 +181,15 @@ class domain_comm : public system_t {
 
   void setup_domain();
   void setup_devices();
-  // Each of these exchanges both directions of one dimension concurrently:
-  // pack both sides, post nonblocking send/recv pairs, wait, unpack. The
-  // per-dimension call order in the drivers stays sequential so that corner
-  // guard cells are still filled correctly.
-  void send_array_guard_cells_both_dirs(typename Conf::multi_array_t& array,
-                                        const typename Conf::grid_t& grid,
-                                        int dim, bool add = false) const;
-  void send_vector_field_guard_cells_both_dirs(vector_field<Conf>& field,
-                                               int dim) const;
-  void send_add_vector_field_guard_cells_both_dirs(vector_field<Conf>& field,
-                                                   int dim) const;
-  void send_two_vector_fields_guard_cells_both_dirs(vector_field<Conf>& field_a,
-                                                    vector_field<Conf>& field_b,
-                                                    int dim) const;
+  void exchange_guards(const guard_fields& fields, bool add) const;
+  void finish_guards() const;
   template <typename PtcType>
   void send_particles_impl(PtcType& ptc, const grid_t<Conf>& grid) const;
 
-  template <typename T>
-  void send_particle_array(T& send_buffer, int& send_num, T& recv_buffer,
-                           int& recv_num, int src, int dst, int tag,
-                           MPI_Request* send_req, MPI_Request* recv_req,
-                           MPI_Status* recv_stat) const;
   template <typename SingleType>
-  void send_particle_array(std::vector<buffer<SingleType>>& buffers,
-                           buffer<int>& buf_nums,
-                           const std::vector<int>& buf_send_idx,
-                           const std::vector<int>& buf_recv_idx, int src,
-                           int dst, std::vector<MPI_Request>& req_send,
-                           std::vector<MPI_Request>& req_recv,
-                           std::vector<MPI_Status>& stat_recv) const;
+  bool exchange_particle_slabs(std::vector<buffer<SingleType>>& buffers,
+                               buffer<int>& counts, int stride, int lanes,
+                               int side, int source, int dest) const;
   // std::vector<particles_t>& ptc_buffers(const particles_t& ptc) const;
   // std::vector<photons_t>& ptc_buffers(const photons_t& ptc) const;
   std::vector<buffer<single_ptc_t>>& ptc_buffers(const particles_t& ptc) const;

@@ -37,7 +37,77 @@ main(int argc, char* argv[]) {
   return result;
 }
 
-TEST_CASE("Writing and reading snapshot", "[snapshot]") {
+namespace {
+template <class Exporter>
+void check_snapshot_prefixes(Exporter& exporter, particle_data_t& ptc,
+                             photon_data_t& ph, size_t rank, size_t ranks) {
+  constexpr size_t capacity = 32;
+  // Check every scalar, flag, cell and 64-bit ID, including an empty rank
+  // alongside populated peers and an entirely empty global dataset.
+  for (bool empty : {false, true}) {
+    const size_t np = empty || (ranks > 1 && rank == 0) ? 0 : 3 + rank % 5;
+    const size_t ng = empty || (ranks > 1 && rank == 1) ? 0 : 2 + rank % 5;
+    auto fill = [&](auto& pool, size_t number, bool poison) {
+      int field = 0;
+      using pool_t = std::decay_t<decltype(pool)>;
+      visit_struct::for_each(static_cast<typename pool_t::base_type&>(pool),
+          [&](const char*, auto& column) {
+            using T = std::remove_pointer_t<decltype(column.host_ptr())>;
+            T values[capacity];
+            for (size_t i = 0; i < capacity; ++i)
+              values[i] = poison ? T(1) : T(256 * rank + 32 * field + i + 2);
+            if constexpr (std::is_same_v<T, uint64_t>)
+              if (!poison) for (auto& v : values) v += uint64_t(1) << 42;
+            column.copy_prefix_from_host(values, capacity);
+            ++field;
+          });
+      pool.set_num(number);
+    };
+    fill(ptc, np, false);
+    fill(ph, ng, false);
+    const std::string path = "Data/snapshot_prefix.h5";
+    REQUIRE(exporter.write_snapshot(path, 17, 0.5));
+    fill(ptc, capacity, true);
+    fill(ph, capacity, true);
+    uint32_t step = 0;
+    double time = 0;
+    exporter.load_snapshot(path, step, time);
+    CHECK(step == 17);
+    CHECK(time == 0.5);
+    auto check = [&](auto& pool, size_t number) {
+      CHECK(pool.number() == number);
+      int field = 0;
+      using pool_t = std::decay_t<decltype(pool)>;
+      visit_struct::for_each(static_cast<typename pool_t::base_type&>(pool),
+          [&](const char*, auto& column) {
+            using T = std::remove_pointer_t<decltype(column.host_ptr())>;
+            T values[capacity];
+            column.copy_prefix_to_host(values, capacity);
+            for (size_t i = 0; i < capacity; ++i) {
+              T expected = T(256 * rank + 32 * field + i + 2);
+              if constexpr (std::is_same_v<T, uint64_t>) expected += uint64_t(1) << 42;
+              REQUIRE(values[i] == (i < number ? expected : T(1)));
+            }
+            ++field;
+          });
+    };
+    check(ptc, np);
+    check(ph, ng);
+  }
+
+  // Only the final rank has an undersized pool. All ranks must reject the
+  // restart together, before the particle-column collective.
+  ptc.set_num(rank + 1 == ranks ? 2 : 0);
+  const std::string oversize = "Data/undersized_pool.h5";
+  REQUIRE(exporter.write_snapshot(oversize, 18, 1.0));
+  if (rank + 1 == ranks) ptc.resize(1);
+  uint32_t step = 0;
+  double time = 0;
+  REQUIRE_THROWS_AS(exporter.load_snapshot(oversize, step, time), std::length_error);
+}
+}  // namespace
+
+TEST_CASE("Writing and reading snapshot", "[snapshot][snapshot_prefix]") {
   using Conf = Config<3>;
   auto& env = sim_env();
 
@@ -65,6 +135,9 @@ TEST_CASE("Writing and reading snapshot", "[snapshot]") {
   auto B = env.register_data<vector_field<Conf>>("B", grid, mem_type);
   auto ptc = env.register_data<particle_data_t>("particles", 1000, mem_type);
   ptc->include_in_snapshot(true);
+  auto ph = env.register_data<photon_data_t>("photons", 32,
+                                             exec_policy_dynamic<Conf>::tmp_mem_type());
+  ph->include_in_snapshot(true);
   auto states = env.register_data<rng_states_t<exec_tag>>("rng_states");
   states->include_in_snapshot(true);
   auto tracker = env.register_system<gather_tracked_ptc<Conf, exec_policy_dynamic>>(grid);
@@ -130,7 +203,7 @@ TEST_CASE("Writing and reading snapshot", "[snapshot]") {
     REQUIRE(ptc->cell[i] ==
                   16 + 16 * 36 + 32 * 36 * 36);
   }
-  // TODO: add checking of rng_states
+  check_snapshot_prefixes(*exporter, *ptc, *ph, comm.rank(), comm.size());
 }
 
 TEST_CASE("Writing tracked particles") {

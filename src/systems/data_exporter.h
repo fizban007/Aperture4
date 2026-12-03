@@ -152,9 +152,6 @@ class data_exporter : public system_t {
   std::string m_dim_str;
   std::string m_xmf_buffer;
 
-  /// tmp_ptc_data stores temporary particle outputs
-  buffer<uint64_t> tmp_ptc_data64;
-  buffer<uint32_t> tmp_ptc_data32;
   /// tmp_grid_data stores the temporary downsampled data for output
   multi_array<output_type, Conf::dim> tmp_grid_data;
   grid_t<Conf> m_output_grid;
@@ -194,8 +191,7 @@ class data_exporter : public system_t {
                         H5File& datafile);
   template <typename PtcData>
   void read_ptc_snapshot(PtcData& data, const std::string& name,
-                         H5File& datafile, size_t number, size_t total,
-                         size_t offset);
+                         H5File& datafile, size_t number, size_t offset);
   void write_multi_array_helper(
       const std::string& name,
       const multi_array<output_type, Conf::dim, typename Conf::idx_t>& array,

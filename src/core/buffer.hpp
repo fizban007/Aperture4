@@ -24,8 +24,10 @@
 #include "core/exec_tags.h"
 #include "core/typedefs_and_constants.h"
 #include "utils/logger.h"
+#include <algorithm>
 #include <cstdlib>
 #include <initializer_list>
+#include <stdexcept>
 #include <type_traits>
 
 #if !defined(CUDA_ENABLED) && !defined(HIP_ENABLED)
@@ -381,6 +383,32 @@ class buffer {
 
   /// Return the pointer to the device memory
   T* dev_ptr() { return m_data_d; }
+
+  /// Transfer an occupied prefix to or from caller-owned host storage. A
+  /// device-only buffer needs no host mirror. Empty transfers accept nullptr.
+  void copy_prefix_to_host(T* dst, size_t count) const {
+    if (count > m_size) throw std::out_of_range("buffer read exceeds capacity");
+    if (!count) return;
+#ifdef GPU_ENABLED
+    if (m_dev_allocated) {
+      GpuSafeCall(gpuMemcpy(dst, m_data_d, count * sizeof(T), gpuMemcpyDeviceToHost));
+      return;
+    }
+#endif
+    std::copy_n(m_data_h, count, dst);
+  }
+
+  void copy_prefix_from_host(const T* src, size_t count) {
+    if (count > m_size) throw std::out_of_range("buffer write exceeds capacity");
+    if (!count) return;
+#ifdef GPU_ENABLED
+    if (m_dev_allocated) {
+      GpuSafeCall(gpuMemcpy(m_data_d, src, count * sizeof(T), gpuMemcpyHostToDevice));
+      return;
+    }
+#endif
+    std::copy_n(src, count, m_data_h);
+  }
 
   /// Copy from device to host. This will block host code execution.
   void copy_to_host(size_t start, size_t amount) {

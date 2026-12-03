@@ -60,17 +60,6 @@ data_exporter<Conf, ExecPolicy>::data_exporter(
   sim_env().params().get_value("fld_output_resample", m_resample);
   sim_env().params().get_value("special_snapshot_interval", m_special_snapshot_interval);
 
-  // Resize the tmp data array
-  size_t max_ptc_num = 100, max_ph_num = 100;
-  sim_env().params().get_value("max_ptc_num", max_ptc_num);
-  sim_env().params().get_value("max_ph_num", max_ph_num);
-
-  // tmp_ptc_data.set_memtype(MemType::host_device);
-  tmp_ptc_data32.set_memtype(ExecPolicy<Conf>::data_mem_type());
-  tmp_ptc_data32.resize(std::max(max_ptc_num, max_ph_num));
-  tmp_ptc_data64.set_memtype(ExecPolicy<Conf>::data_mem_type());
-  tmp_ptc_data64.resize(std::max(max_ptc_num, max_ph_num));
-
   // Obtain the output grid
   for (int i = 0; i < Conf::dim; i++) {
     m_output_grid.N[i] = m_grid.reduced_dim(i) / m_downsample;
@@ -573,7 +562,7 @@ data_exporter<Conf, ExecPolicy>::load_snapshot(const std::string& filename,
       if (is_multi_rank()) {
         m_comm->get_total_num_offset(ptc_num, total, offset);
       }
-      read_ptc_snapshot(*ptr, it.first, snapfile, ptc_num, total, offset);
+      read_ptc_snapshot(*ptr, it.first, snapfile, ptc_num, offset);
     } else if (auto* ptr = dynamic_cast<photon_data_t*>(data)) {
       size_t ph_num;
       int rank = 0;
@@ -588,7 +577,7 @@ data_exporter<Conf, ExecPolicy>::load_snapshot(const std::string& filename,
       if (is_multi_rank()) {
         m_comm->get_total_num_offset(ph_num, total, offset);
       }
-      read_ptc_snapshot(*ptr, it.first, snapfile, ph_num, total, offset);
+      read_ptc_snapshot(*ptr, it.first, snapfile, ph_num, offset);
     } else if (auto* ptr = dynamic_cast<rng_states_t<exec_tag>*>(data)) {
       read(*ptr, it.first, snapfile, true);
     }
@@ -829,49 +818,45 @@ data_exporter<Conf, ExecPolicy>::write_xmf_field_entry(
   }
 }
 
+namespace detail {
+// Visit datasets in their original order. CPU HDF5 can use the particle
+// column directly. Device columns need at most one occupied column in host
+// memory, and no device scratch. Empty ranks still join collective HDF5 I/O.
+template <bool Reading, typename ExecTag, typename PtcData, typename IO>
+void visit_snapshot_columns(PtcData& data, size_t count, IO io) {
+  visit_struct::for_each(static_cast<typename PtcData::base_type&>(data),
+      [&](const char* entry, auto& column) {
+        using T = std::remove_pointer_t<decltype(column.host_ptr())>;
+        if (count == 0) {
+          T dummy{};
+          io(entry, &dummy);
+        } else if constexpr (std::is_same_v<ExecTag, exec_tags::device>) {
+          std::unique_ptr<T[]> host(new T[count]);
+          if constexpr (!Reading) column.copy_prefix_to_host(host.get(), count);
+          io(entry, host.get());
+          if constexpr (Reading) column.copy_prefix_from_host(host.get(), count);
+        } else {
+          io(entry, column.host_ptr());
+        }
+      });
+}
+}  // namespace detail
+
 template <typename Conf, template <class> class ExecPolicy>
 template <typename PtcData>
 void
 data_exporter<Conf, ExecPolicy>::write_ptc_snapshot(PtcData& data,
                                                     const std::string& name,
                                                     H5File& datafile) {
-  auto& ptc_buffer64 = tmp_ptc_data64;
-  auto& ptc_buffer32 = tmp_ptc_data32;
-  size_t number = data.number();
-  Logger::print_debug("Writing snapshot of {} particles", number);
-  size_t total = number;
-  size_t offset = 0;
-  bool multi_rank = is_multi_rank();
-  if (multi_rank) {
-    m_comm->get_total_num_offset(number, total, offset);
-  }
-  visit_struct::for_each(
-      adapt(exec_tag{}, data),
-      [&ptc_buffer64, &ptc_buffer32, &name, &datafile, number, total, offset,
-       multi_rank](const char* entry, auto u) {
-        // Copy to the temporary ptc buffer
-        // ptr_copy(exec_tags::device{}, reinterpret_cast<uint64_t*>(u),
-        // ptc_buffer.dev_ptr(), number,
-        typedef typename std::remove_reference_t<decltype(*u)> data_type;
-        auto write_component = [&](auto& ptc_buffer) {
-          auto ptr = adapt(exec_tag{}, ptc_buffer);
-          ptr_copy(exec_tag{}, reinterpret_cast<decltype(ptr)>(u), ptr, number,
-                   0, 0);
-          ptc_buffer.copy_to_host();
-          if (multi_rank) {
-            datafile.write_parallel(
-                reinterpret_cast<const data_type*>(ptc_buffer.host_ptr()),
-                number, total, offset, number, 0, name + "_" + entry);
-          } else {
-            datafile.write(reinterpret_cast<data_type*>(ptc_buffer.host_ptr()),
-                           number, name + "_" + entry);
-          }
-        };
-        if (sizeof(data_type) == 4) {
-          write_component(ptc_buffer32);
-        } else if (sizeof(data_type) == 8) {
-          write_component(ptc_buffer64);
-        }
+  const size_t number = data.number();
+  size_t total = number, offset = 0;
+  if (is_multi_rank()) m_comm->get_total_num_offset(number, total, offset);
+  detail::visit_snapshot_columns<false, exec_tag>(data, number,
+      [&](const char* entry, auto* host) {
+        if (is_multi_rank())
+          datafile.write_parallel(host, number, total, offset, number, 0, name + "_" + entry);
+        else
+          datafile.write(host, number, name + "_" + entry);
       });
 }
 
@@ -881,43 +866,16 @@ void
 data_exporter<Conf, ExecPolicy>::read_ptc_snapshot(PtcData& data,
                                                    const std::string& name,
                                                    H5File& datafile,
-                                                   size_t number, size_t total,
-                                                   size_t offset) {
-  auto& ptc_buffer64 = tmp_ptc_data64;
-  auto& ptc_buffer32 = tmp_ptc_data32;
-  bool multi_rank = is_multi_rank();
-  // visit_struct::for_each(data.dev_ptrs(), [&ptc_buffer, &name, &datafile,
-  visit_struct::for_each(
-      adapt(exec_tag{}, data),
-      [&ptc_buffer64, &ptc_buffer32, &name, &datafile, number, total, offset,
-       multi_rank](const char* entry, auto u) {
-        typedef typename std::remove_reference_t<decltype(*u)> data_type;
-        Logger::print_info("reading {}", entry);
-        auto read_component = [&](auto& ptc_buffer) {
-          if (multi_rank) {
-            datafile.read_subset(
-                reinterpret_cast<data_type*>(ptc_buffer.host_ptr()), number,
-                name + "_" + entry, offset, number, 0);
-          } else {
-            datafile.read_array(
-                reinterpret_cast<data_type*>(ptc_buffer.host_ptr()), number,
-                name + "_" + entry);
-          }
-          ptc_buffer.copy_to_device();
-          // ptr_copy(exec_tags::device{}, ptc_buffer.dev_ptr(),
-          // reinterpret_cast<uint64_t*>(u), number, 0,
-          auto ptr = adapt(exec_tag{}, ptc_buffer);
-          ptr_copy(typename ExecPolicy<Conf>::exec_tag{}, ptr,
-                   reinterpret_cast<decltype(ptr)>(u), number, 0, 0);
-          // for (int i = 0; i < number; i++) {
-          //   Logger::print_debug("{} is {}", entry, u[i]);
-          // }
-        };
-        if (sizeof(data_type) == 4) {
-          read_component(ptc_buffer32);
-        } else if (sizeof(data_type) == 8) {
-          read_component(ptc_buffer64);
-        }
+                                                   size_t number, size_t offset) {
+  // Agree before entering a collective read, even when only one pool is too small.
+  int fits = number <= data.size();
+  if (is_multi_rank())
+    MPI_Allreduce(MPI_IN_PLACE, &fits, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  if (!fits)
+    throw std::length_error("Snapshot exceeds local pool capacity for " + name);
+  detail::visit_snapshot_columns<true, exec_tag>(data, number,
+      [&](const char* entry, auto* host) {
+        datafile.read_subset(host, number, name + "_" + entry, offset, number, 0);
       });
   data.set_num(number);
 }

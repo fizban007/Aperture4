@@ -77,6 +77,7 @@ class field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>
   int m_damping_length_horizon = 20;
   float m_damping_coef_horizon = 0.001;
   bool m_damp_to_background = true;
+  bool m_inner_excision = false;
   const grid_ks_t<Conf>& m_ks_grid;
   const domain_comm<Conf, ExecPolicy>* m_comm = nullptr;
 

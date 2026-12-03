@@ -29,6 +29,7 @@ struct ks_filter_planes {
   static constexpr int capacity = 4 + max_ptc_types;
   typename Conf::ndptr_t src[capacity], dst[capacity];
   stagger_t stagger[capacity];
+  bool inner_excision = false;
 };
 
 // Each cell carries the last valid scalar result through component order.
@@ -66,11 +67,18 @@ filter_ks_batch(ExecPolicy, ks_filter_planes<Conf> ports, int count,
                     for (int d = 0; d < 2; ++d) {
                       const int lo = grid.guard[d],
                                 hi = grid.dims[d] - lo + st[d];
+                      const bool normal = ports.inner_excision && c == 0 && d == 0;
                       inside &=
-                          pos[d] >= lo - (boundary[2 * d] ? 0 : extend) &&
+                          pos[d] >= lo - (boundary[2 * d] ? int(normal) : extend) &&
                           pos[d] < hi + (boundary[2 * d + 1] ? 0 : extend);
                       edge[2 * d] = boundary[2 * d] && pos[d] == lo;
                       edge[2 * d + 1] = boundary[2 * d + 1] && pos[d] == hi - 1;
+                      if (normal && pos[d] <= lo) {
+                        // Charge uses a clamped binomial at the first vertex.
+                        // Its commuting flux filter holds the wall face fixed
+                        // radially and includes it in the next face stencil.
+                        edge[0] = edge[1] = pos[d] < lo;
+                      }
                     }
                   }
                   if (inside) {
@@ -81,6 +89,8 @@ filter_ks_batch(ExecPolicy, ks_filter_planes<Conf> ports, int count,
                     value = sum / area[idx];
                   }
                   ports.dst[c].p[idx.linear] = value;
+                  if (c == 0 && ports.inner_excision && pos[0] + 1 == grid.guard[0])
+                    value = history[idx];  // Other components do not own this face.
                 }
                 if (!interior) history[idx] = value;
               });

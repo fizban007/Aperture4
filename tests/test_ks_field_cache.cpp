@@ -534,3 +534,80 @@ TEST_CASE("Current filtering writes deterministic physical exterior guards",
     }
   }
 }
+
+TEST_CASE("KS radial excision conserves charge on the first dual cells",
+          "[gr2d][ks_excision]") {
+  using namespace Aperture;
+  int smooth = 0;
+  SECTION("raw Esirkepov flux") {}
+  SECTION("five metric-weighted filter passes") { smooth = 5; }
+  auto& env = sim_env();
+  env.reset();
+  env.params().add("N", std::vector<int64_t>{32, 48});
+  env.params().add("guard", std::vector<int64_t>{3, 3});
+  env.params().add("lower", std::vector<double>{0, 0});
+  env.params().add("size", std::vector<double>{0.128, M_PI});
+  env.params().add("bh_spin", 0.998);
+  env.params().add("dt", 0.001);
+  env.params().add("max_ptc_num", int64_t(16));
+  env.params().add("sort_interval", int64_t(0));
+  env.params().add("current_smoothing", int64_t(smooth));
+  env.params().add("fld_output_interval", int64_t(1));
+  env.params().add("rho_interval", int64_t(1));
+  env.params().add("damping_length", int64_t(2));
+  env.params().add("use_implicit", true);
+  env.params().add("ks_inner_excision", true);
+  env.params().add("q_e", 1.0);
+  grid_ks_t<Conf> grid;
+  env.register_system<Updater>(grid);
+  env.register_system<Solver>(grid);
+  env.init();
+  particle_data_t* ptc;
+  scalar_field<Conf> *rho, *div;
+  vector_field<Conf>* j;
+  env.get_data("particles", &ptc);
+  env.get_data("Rho_total", &rho);
+  env.get_data("divE", &div);
+  env.get_data("J", &j);
+  const int g = grid.guard[0];
+  const auto ext = grid.extent();
+  const auto start = Conf::idx(index_t<2>(g, 27), ext).linear;
+  // The two opposite charges start at the same point, hence G^0=0.
+  // The electron exits immediately and the positron stays on the mesh.
+  for (int sp = 0; sp < 2; ++sp)
+    ptc_append(typename Policy::exec_tag{}, *ptc, {0.08, 0.99999, 0},
+               {sp == 0 ? Scalar(-8) : Scalar(30), 1, 1}, start, 2,
+               gen_ptc_type_flag(sp == 0 ? PtcType::electron : PtcType::positron));
+  buffer<uint32_t> cells(2, Policy::data_mem_type());
+  for (int n = 0; n < 6; ++n) {
+    env.update();
+    rho->copy_to_host();
+    div->copy_to_host();
+    j->copy_to_host();
+    Policy::launch([] LAMBDA(auto particles, auto result) {
+      Policy::loop(0, 2, [&] LAMBDA(int i) { result[i] = particles.cell[i]; });
+    }, *ptc, cells);
+    Policy::sync_stream();
+    cells.copy_to_host();
+    REQUIRE(cells[0] == empty_cell);
+    REQUIRE(cells[1] != empty_cell);
+    double error = 0, signal = 0, wall_flux = 0;
+    for (int y = 15; y <= 39; ++y) {
+      auto wall = Conf::idx(index_t<2>(g - 1, y), ext);
+      wall_flux += (*j)[0][wall] * grid.m_Ad[0][wall];
+      for (int x = g; x < g + 8; ++x) {
+        auto i = Conf::idx(index_t<2>(x, y), ext);
+        error = std::max(error, std::abs(double((*rho)[0][i]) - (*div)[0][i]));
+        signal = std::max(signal, std::abs(double((*rho)[0][i])));
+      }
+    }
+    CAPTURE(smooth, n, signal, error, wall_flux);
+    REQUIRE(signal > 0);
+    CHECK(error < 24 * std::numeric_limits<Scalar>::epsilon() * signal);
+    // A negative charge of weight two leaves toward decreasing radius.
+    // The remaining positive particle has zero shape outside the wall.
+    const double expected_flux = n == 0 ? 2 * grid.cell_size() / 0.001 : 0;
+    CHECK(std::abs(wall_flux - expected_flux) <
+          12 * std::numeric_limits<Scalar>::epsilon() * (1 + expected_flux));
+  }
+}

@@ -159,6 +159,8 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::init() {
   sim_env().params().get_value("damping_coef", m_damping_coef);
   sim_env().params().get_value("damping_coef_horizon", m_damping_coef_horizon);
   sim_env().params().get_value("damp_to_background", m_damp_to_background);
+  if constexpr (Conf::dim == 2)
+    sim_env().params().get_value("ks_inner_excision", m_inner_excision);
 
   auto type = ExecPolicy<Conf>::data_mem_type();
   if constexpr (Conf::dim == 2) {
@@ -752,8 +754,9 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_dD_dt(
   using namespace Metric_KS;
 
   if constexpr (Conf::dim == 2) {
+    const bool evolve_wall = m_inner_excision && is_boundary[0];
     ExecPolicy<Conf>::launch(
-        [is_boundary] LAMBDA(auto auxH, auto J, auto dD_dt, auto grid_ptrs) {
+        [is_boundary, evolve_wall] LAMBDA(auto auxH, auto J, auto dD_dt, auto grid_ptrs) {
           auto& grid = ExecPolicy<Conf>::grid();
           auto ext = grid.extent();
           ExecPolicy<Conf>::loop(
@@ -762,23 +765,24 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_dD_dt(
                 if (grid.is_in_bound(pos)) {
                   value_t th =
                       grid_ks_t<Conf>::theta(grid.coord(1, pos[1], true));
-                  if (pos[1] == grid.guard[1] &&
-                      math::abs(th) < 0.1 * grid.delta[1]) {
-                    dD_dt[0][idx] =
-                        (auxH[2][idx]) / grid_ptrs.Ad[0][idx] - J[0][idx];
-                  } else {
-                    dD_dt[0][idx] = (auxH[2][idx] - auxH[2][idx.dec_y()]) /
-                                        grid_ptrs.Ad[0][idx] -
-                                    J[0][idx];
-                  }
-                  // At theta = pi boundary, do an additional update
-                  if (pos[1] == grid.N[1] + grid.guard[1] - 1 &&
-                      math::abs(th + grid.delta[1] - M_PI) <
-                          0.1 * grid.delta[1]) {
-                    dD_dt[0][idx.inc_y()] =
-                        (-auxH[2][idx]) / grid_ptrs.Ad[0][idx.inc_y()] -
-                        J[0][idx.inc_y()];
-                  }
+                  auto radial_ampere = [&] LAMBDA(auto face) {
+                    auto lower = (pos[1] == grid.guard[1] &&
+                                  math::abs(th) < 0.1 * grid.delta[1])
+                                     ? value_t(0) : auxH[2][face.dec_y()];
+                    dD_dt[0][face] = (auxH[2][face] - lower) /
+                                         grid_ptrs.Ad[0][face] - J[0][face];
+                    if (pos[1] == grid.N[1] + grid.guard[1] - 1 &&
+                        math::abs(th + grid.delta[1] - M_PI) < 0.1 * grid.delta[1]) {
+                      auto south = face.inc_y();
+                      dD_dt[0][south] = -auxH[2][face] / grid_ptrs.Ad[0][south] - J[0][south];
+                    }
+                  };
+                  radial_ampere(idx);
+                  // The first active charge vertex also owns its inner dual
+                  // face. Share its H_phi edge with the theta Ampere stencil
+                  // below, so div(curl H) cancels at every predictor stage.
+                  if (evolve_wall && pos[0] == grid.guard[0])
+                    radial_ampere(idx.dec_x());
 
                   dD_dt[1][idx] = (auxH[2][idx.dec_x()] - auxH[2][idx]) /
                                       grid_ptrs.Ad[1][idx] -
@@ -976,17 +980,12 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::boundary_conditions(
     vector_field<Conf>& D, vector_field<Conf>& B) {
   if constexpr (Conf::dim == 2) {  // 2D implementation
     if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[0]) {
-      // if (false) {
-      int damping_length = m_damping_length_horizon;
-      typename Conf::value_t damping_coef = m_damping_coef_horizon;
-      // bool damp_to_background = m_damp_to_background;
-      bool damp_to_background =
-          false;  // always damp to zero inside the horizon
+      const bool evolve_wall = m_inner_excision;
       typedef typename Conf::idx_t idx_t;
       typedef typename Conf::value_t value_t;
       // Inner boundary inside horizon
       ExecPolicy<Conf>::launch(
-          [damping_length, damping_coef, damp_to_background] LAMBDA(
+          [evolve_wall] LAMBDA(
               auto D, auto B, auto D0, auto B0) {
             auto& grid = ExecPolicy<Conf>::grid();
             auto ext = grid.extent();
@@ -994,12 +993,21 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::boundary_conditions(
             ExecPolicy<Conf>::loop(0, grid.dims[1], [&] LAMBDA(auto n1) {
               auto pos = index_t<Conf::dim>(grid.guard[0], n1);
               auto idx = typename Conf::idx_t(pos, ext);
-              D[0][idx.dec_x()] = D[0][idx] + D0[0][idx] - D0[0][idx.dec_x()];
-              D[1][idx.dec_x()] = D[1][idx] + D0[1][idx] - D0[1][idx.dec_x()];
-              D[2][idx.dec_x()] = D[2][idx] + D0[2][idx] - D0[2][idx.dec_x()];
-              B[0][idx.dec_x()] = B[0][idx] + B0[0][idx] - B0[0][idx.dec_x()];
-              B[1][idx.dec_x()] = B[1][idx] + B0[1][idx] - B0[1][idx.dec_x()];
-              B[2][idx.dec_x()] = B[2][idx] + B0[2][idx] - B0[2][idx.dec_x()];
+              auto ghost = idx.dec_x();
+              if (evolve_wall) {
+                // The solver advances perturbations about the prescribed
+                // background. Extend them downwind so the stationary Wald
+                // solution remains exact, including at a curved boundary.
+                for (int c = 0; c < 3; ++c) {
+                  if (c != 0) D[c][ghost] = D[c][idx];
+                  B[c][ghost] = B[c][idx];
+                }
+              } else {
+                for (int c = 0; c < 3; ++c) {
+                  D[c][ghost] = D[c][idx] + D0[c][idx] - D0[c][ghost];
+                  B[c][ghost] = B[c][idx] + B0[c][idx] - B0[c][ghost];
+                }
+              }
               // B[0][idx.dec_x()] = -B0[0][idx.dec_x()];
               // B[1][idx.dec_x()] = -B0[1][idx.dec_x()];
               // B[2][idx.dec_x()] = -B0[2][idx.dec_x()];

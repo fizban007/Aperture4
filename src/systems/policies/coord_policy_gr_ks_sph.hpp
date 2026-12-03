@@ -67,8 +67,10 @@ class coord_policy_gr_ks_sph {
   coord_policy_gr_ks_sph(const grid_t<Conf> &grid)
       : m_grid(dynamic_cast<const grid_type &>(grid)) {
     m_a = m_grid.a;
-    if constexpr (Conf::dim == 2)
+    if constexpr (Conf::dim == 2) {
       sim_env().params().get_value("gr_ks_picard_tol", m_picard_tol);
+      sim_env().params().get_value("ks_inner_excision", m_inner_excision);
+    }
     vec_t<value_t, Conf::dim> sim_lower, sim_size;
     sim_env().params().get_vec_t("lower", sim_lower);
     sim_env().params().get_vec_t("size", sim_size);
@@ -76,6 +78,7 @@ class coord_policy_gr_ks_sph {
     m_theta_max = sim_lower[1] + sim_size[1];
   }
   ~coord_policy_gr_ks_sph() = default;
+  bool inner_excision() const { return m_inner_excision; }
 
   void init() {
     nonown_ptr<vector_field<Conf>> E;
@@ -321,6 +324,7 @@ class coord_policy_gr_ks_sph {
   template <typename ExecPolicy>
   void filter_current_pass(filter_planes ports, int count, typename Conf::multi_array_t& carry,
                            const vec_t<bool, 4>& boundary, int extend) const {
+    ports.inner_excision = m_inner_excision && boundary[0];
     filter_ks_batch(ExecPolicy{}, ports, count, carry, m_grid, boundary, extend);
   }
 
@@ -396,6 +400,7 @@ class coord_policy_gr_ks_sph {
  private:
   const grid_type &m_grid;
   value_t m_a;
+  bool m_inner_excision = false;
   value_t m_picard_tol = sizeof(value_t) == sizeof(float) ? 1.e-6 : 1.e-12;
   value_t m_theta_min = 0.0;
   value_t m_theta_max = M_PI;

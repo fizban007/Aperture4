@@ -166,6 +166,25 @@ struct deposit_t<1, spline_t> {
 
 template <typename spline_t, bool SkipZero>
 struct deposit_t<2, spline_t, SkipZero> {
+  // Remove the absorbed endpoint's remaining shape from every active dual
+  // volume by a radial flux. The real orbit (including its angular motion)
+  // has already deposited its Esirkepov current. Each face carries all
+  // surviving endpoint weight at vertices exterior to that face.
+  template <typename Context, typename Current, typename Idx, typename T>
+  static HD_INLINE void drain_inner_endpoint(const Context& ctx, Current& J,
+                                             Idx end_cell, int first_vertex,
+                                             T dt) {
+    spline_t shape;
+    T tail = 0;
+    for (int i = spline_t::radius; i >= first_vertex; --i) {
+      tail += shape(i - ctx.new_x[0]);
+      for (int j = 1 - spline_t::radius; j <= spline_t::radius; ++j) {
+        auto face = end_cell.inc_x(i - 1).inc_y(j);
+        atomic_add(&J[0][face], -ctx.weight * tail * shape(j - ctx.new_x[1]) / dt);
+      }
+    }
+  }
+
   template <typename value_t, typename ContextType, typename JFieldType,
             typename RhoFieldType, typename RhoTotalFieldType, typename idx_t>
   HOST_DEVICE void operator()(ContextType &context, JFieldType &J,

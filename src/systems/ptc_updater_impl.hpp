@@ -291,12 +291,17 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
   auto masses = m_masses;
   auto coord_policy = *m_coord_policy;
   auto phys_policy = *m_phys_policy;
+  bool inner_excision = false;
+  if constexpr (Conf::dim == 2 &&
+                std::is_same_v<CoordPolicy<Conf>, coord_policy_gr_ks_sph<Conf>>)
+    inner_excision = coord_policy.inner_excision() &&
+                     (!m_comm || m_comm->domain_info().is_boundary[0]);
   bool deposit_rho = (step % rho_interval == 0);
 
   // timer::stamp("ptc");
   // Main particle update loop
   ExecPolicy<Conf>::launch(
-      [begin, end, dt, rho_interval, deposit_rho, charges, masses, coord_policy,
+      [begin, end, dt, rho_interval, deposit_rho, inner_excision, charges, masses, coord_policy,
        phys_policy] LAMBDA(auto ptc, auto E, auto B, auto J, auto Rho,
                            auto rho_total, auto states) {
         auto &grid = ExecPolicy<Conf>::grid();
@@ -435,6 +440,7 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
           ptc.p3[n] = context.p[2];
           ptc.E[n] = context.gamma;
 
+          const bool absorbed = inner_excision && pos[0] < int(grid.guard[0]);
           if (!check_flag(context.flag, PtcFlag::ignore_current) &&
               !check_flag(context.flag, PtcFlag::test_particle)) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__)
@@ -445,13 +451,19 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
             constexpr bool skip_zero = false;
 #endif
             deposit_t<Conf::dim, typename Conf::spline_t, skip_zero> deposit{};
-            deposit(context, J, Rho, rho_total, idx, ext, dt, deposit_rho);
+            deposit(context, J, Rho, rho_total, idx, ext, dt, deposit_rho && !absorbed);
+            if constexpr (Conf::dim == 2 &&
+                          std::is_same_v<CoordPolicy<Conf>, coord_policy_gr_ks_sph<Conf>>) {
+              if (absorbed)
+                deposit.drain_inner_endpoint(context, J, Conf::idx(pos, ext),
+                                             int(grid.guard[0]) - pos[0], dt);
+            }
           }
 
           ptc.x1[n] = context.new_x[0];
           ptc.x2[n] = context.new_x[1];
           ptc.x3[n] = context.new_x[2];
-          ptc.cell[n] = Conf::idx(pos, ext).linear;
+          ptc.cell[n] = absorbed ? empty_cell : Conf::idx(pos, ext).linear;
           // ptc.cell[n] = context.cell + context.dc.dot(ext.strides());
         });
         // ptc, E, B, J, Rho, grid, phys_policy);

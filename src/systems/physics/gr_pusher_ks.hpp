@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include "core/cuda_control.h"
 #include "core/math.hpp"
 #include "systems/physics/geodesic_ks.hpp"
@@ -54,10 +56,20 @@ template <typename T>
 struct ks_metric_2d {
   T a, r, sth, cth, rho2, inv_rho2, g11, alpha, beta, gu11;
 
-  HD_INLINE ks_metric_2d(T spin, T radius, T theta)
+  // A spherical chart has no invertible phi basis exactly at a pole. Use
+  // the one-sided metric within one angular roundoff unit only. Positions
+  // and the charge shape retain their actual cell coordinates.
+  HD_INLINE static T polar_sine(T theta) {
+    const T s = math::sin(theta);
+    constexpr T eps = std::numeric_limits<T>::epsilon();
+    if (math::abs(s) >= eps) return s;
+    return theta < T(0) || theta > T(M_PI) ? -eps : eps;
+  }
+
+  HD_INLINE ks_metric_2d(T spin, T radius, T theta, bool regular_poles = true)
       : a(spin),
         r(radius),
-        sth(math::sin(theta)),
+        sth(regular_poles ? polar_sine(theta) : math::sin(theta)),
         cth(math::cos(theta)),
         rho2(r * r + a * a * cth * cth),
         inv_rho2(T(1) / rho2),
@@ -80,7 +92,7 @@ gr_ks_boris_update(value_t a, const vec_t<value_t, 3> &x, vec_t<value_t, 3> &u,
                    value_t &gamma, const vec_t<value_t, 3> &B,
                    const vec_t<value_t, 3> &D, value_t dt, value_t e_over_m) {
   using metric = Metric_KS::spatial<value_t>;
-  const ks_metric_2d<value_t> position(a, x[0], x[1]);
+  const ks_metric_2d<value_t> position(a, x[0], x[1], spherical_2d);
   const auto sth = position.sth, cth = position.cth;
   const auto alpha =
       spherical_2d ? position.alpha : metric::alpha(a, x[0], sth, cth);
@@ -270,6 +282,7 @@ template <typename T>
 struct ks_midpoint_result {
   T dr;
   int sweeps;
+  T dtheta;
 };
 
 template <typename T>
@@ -307,7 +320,7 @@ gr_ks_geodesic_advance_2d(T a, T dt, vec_t<T, 3> &x, vec_t<T, 3> &u,
   }
   x += velocity * dt;
   u += force * dt;
-  return {velocity[0] * dt, sweeps};
+  return {velocity[0] * dt, sweeps, velocity[1] * dt};
 }
 
 }  // namespace Aperture

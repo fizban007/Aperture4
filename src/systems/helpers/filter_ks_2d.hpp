@@ -30,6 +30,7 @@ struct ks_filter_planes {
   typename Conf::ndptr_t src[capacity], dst[capacity];
   stagger_t stagger[capacity];
   bool inner_excision = false;
+  vec_t<bool, 2> polar_flux = {false, false};
 };
 
 // Each cell carries the last valid scalar result through component order.
@@ -85,7 +86,8 @@ filter_ks_batch(ExecPolicy, ks_filter_planes<Conf> ports, int count,
                     const auto area = c == 0 ? area0 : (c == 1 ? area1 : area2);
                     const value_t sum =
                         detail::field_filter_with_geom_factor<2>::apply(
-                            idx, ports.src[c], area, edge);
+                            idx, ports.src[c], area, edge,
+                            c == 1 ? ports.polar_flux : vec_t<bool, 2>{false, false});
                     value = sum / area[idx];
                   }
                   ports.dst[c].p[idx.linear] = value;

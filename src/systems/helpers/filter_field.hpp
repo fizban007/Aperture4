@@ -114,7 +114,21 @@ struct field_filter_with_geom_factor<2> {
   template <typename Array, typename ConstArray>
   static HD_INLINE typename Array::value_t apply(
       const typename Array::idx_t& idx, const Array& f,
-      const ConstArray& factor, const vec_t<bool, 4>& is_boundary) {
+      const ConstArray& factor, const vec_t<bool, 4>& is_boundary,
+      vec_t<bool, 2> zero_y = {false, false}) {
+    // At a true pole the dual cell has no exterior theta flux. The
+    // divergence of this zero-extended flux filter equals the clamped
+    // charge filter, including on the first and last charge vertices.
+    const bool zero_lo = zero_y[0] && is_boundary[2];
+    const bool zero_hi = zero_y[1] && is_boundary[3];
+    if (zero_lo || zero_hi) {
+      const auto x_edges = is_boundary.template subset<0, 2>();
+      const auto center = field_filter_with_geom_factor<1>::apply(idx, f, factor, x_edges);
+      if (zero_lo && zero_hi) return 0.5f * center;
+      const auto inner = zero_lo ? idx.inc_y(!is_boundary[3]) : idx.dec_y(!is_boundary[2]);
+      return 0.5f * center +
+             0.25f * field_filter_with_geom_factor<1>::apply(inner, f, factor, x_edges);
+    }
     return 0.25f * f[idx] * factor[idx]
          + 0.125f * f[idx.inc_x(!is_boundary[1])] * factor[idx.inc_x(!is_boundary[1])]
          + 0.125f * f[idx.dec_x(!is_boundary[0])] * factor[idx.dec_x(!is_boundary[0])]
@@ -232,9 +246,10 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
                        multi_array<value_t, Dim, Idx_t>& tmp,
                        const multi_array<value_t, Dim, Idx_t>& geom_factor,
                        const vec_t<bool, 2 * Dim>& is_boundary,
-                       stagger_t stagger, int extend = 0) {
+                       stagger_t stagger, int extend = 0,
+                       vec_t<bool, 2> zero_y = {false, false}) {
   ExecPolicy::launch(
-      [is_boundary, stagger, extend] LAMBDA(auto result, auto f, auto factor) {
+      [is_boundary, stagger, extend, zero_y] LAMBDA(auto result, auto f, auto factor) {
         auto& grid = ExecPolicy::grid();
         auto ext = grid.extent();
         // vec_t<int, Dim> offsets;
@@ -266,10 +281,12 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
                       is_boundary[i * 2 + 1] &&
                       (pos[i] == grid.dims[i] - grid.guard[i] - 1 + stagger[i]);
                 }
-                result[idx] =
-                    detail::field_filter_with_geom_factor<Dim>::apply(
-                        idx, f, factor, boundary_cell) /
-                    factor[idx];
+                if constexpr (Dim == 2)
+                  result[idx] = detail::field_filter_with_geom_factor<2>::apply(
+                                    idx, f, factor, boundary_cell, zero_y) / factor[idx];
+                else
+                  result[idx] = detail::field_filter_with_geom_factor<Dim>::apply(
+                                    idx, f, factor, boundary_cell) / factor[idx];
               }
             });
         // result, f, factor);

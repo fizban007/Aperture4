@@ -611,3 +611,158 @@ TEST_CASE("KS radial excision conserves charge on the first dual cells",
           12 * std::numeric_limits<Scalar>::epsilon() * (1 + expected_flux));
   }
 }
+
+TEST_CASE("KS particles reflect and conserve charge at both physical poles",
+          "[gr2d][ks_axis2d]") {
+  using namespace Aperture;
+  int smooth = 0;
+  bool exact_axis = false;
+  SECTION("raw current") {}
+  SECTION("regular meridional orbit at the pole") { exact_axis = true; smooth = 5; }
+  SECTION("production five-pass current filter") { smooth = 5; }
+  auto& env = sim_env();
+  env.reset();
+  constexpr int nr = 32, nt = 48, g = 3;
+  env.params().add("N", std::vector<int64_t>{nr, nt});
+  env.params().add("guard", std::vector<int64_t>{g, g});
+  env.params().add("lower", std::vector<double>{std::log(3.), 0});
+  env.params().add("size", std::vector<double>{0.32, M_PI});
+  env.params().add("bh_spin", exact_axis ? 0.0 : 0.998);
+  env.params().add("dt", 0.005);
+  env.params().add("max_ptc_num", int64_t(16));
+  env.params().add("sort_interval", int64_t(0));
+  env.params().add("current_smoothing", int64_t(smooth));
+  env.params().add("fld_output_interval", int64_t(1));
+  env.params().add("rho_interval", int64_t(1));
+  env.params().add("damping_length", int64_t(2));
+  env.params().add("use_implicit", true);
+  env.params().add("ks_inner_excision", true);
+  env.params().add("q_e", 1.);
+  grid_ks_t<Conf> grid;
+  auto photons = env.register_data<photon_data_t>("photons", 2, Policy::data_mem_type());
+  env.register_data<scalar_field<Conf>>("Rho_ph", grid, field_type::vert_centered,
+                                        Policy::data_mem_type());
+  env.register_system<Updater>(grid);
+  env.register_system<Solver>(grid);
+  env.init();
+  particle_data_t* ptc;
+  scalar_field<Conf> *rho, *div, *electrons, *positrons;
+  env.get_data("particles", &ptc);
+  env.get_data("Rho_total", &rho);
+  env.get_data("divE", &div);
+  env.get_data("Rho_e", &electrons);
+  env.get_data("Rho_p", &positrons);
+  vector_field<Conf>* current;
+  env.get_data("J", &current);
+  const auto ext = grid.extent();
+  for (int pole = 0; pole < 2; ++pole) {
+    const auto start = Conf::idx(index_t<2>(g + nr / 2, pole ? g + nt - 1 : g), ext);
+    const Scalar sign = pole ? 1 : -1;
+    // Equal and opposite charges start co-located (initial Gauss residual zero).
+    // Only the fast electron crosses on the first step. The positron moves away.
+    const Scalar y = exact_axis ? (pole ? std::nextafter(Scalar(1), Scalar(0)) : Scalar(0))
+                                : (pole ? Scalar(0.999) : Scalar(0.001));
+    for (int sp = 0; sp < 2; ++sp)
+      ptc_append(typename Policy::exec_tag{}, *ptc, {0.3, y, 0},
+                 {0, sign * (sp ? -1 : 8), 0}, start.linear, 0.25,
+                 gen_ptc_type_flag(sp ? PtcType::positron : PtcType::electron));
+    ptc_append(typename Policy::exec_tag{}, *photons, {0.3, y, 0}, {0, sign * 8, 0},
+               start.linear, 1, 0);
+  }
+  buffer<Scalar> state(6 * 5, Policy::data_mem_type());
+  for (int step = 0; step < 6; ++step) {
+    env.update();
+    rho->copy_to_host();
+    div->copy_to_host();
+    electrons->copy_to_host();
+    positrons->copy_to_host();
+    if (exact_axis) current->copy_to_host();
+    auto read_state = [&](auto& data, int count, int offset) {
+      Policy::launch([=] LAMBDA(auto particles, auto out) {
+        Policy::loop(0, count, [&] LAMBDA(int i) {
+          const int k = 5 * (offset + i);
+          out[k] = particles.cell[i] != empty_cell;
+          out[k + 1] = particles.p2[i];
+          out[k + 2] = particles.x2[i];
+          out[k + 3] = particles.x3[i];
+          out[k + 4] = particles.E[i];
+        });
+      }, data, state);
+    };
+    read_state(*ptc, 4, 0);
+    read_state(*photons, 2, 4);
+    Policy::sync_stream();
+    state.copy_to_host();
+    for (int i = 0; i < 6; ++i) {
+      CAPTURE(step, smooth, i);
+      REQUIRE(state[5 * i] == 1);
+      for (int k = 1; k < 5; ++k) REQUIRE(std::isfinite(state[5 * i + k]));
+      CHECK(state[5 * i + 2] >= 0);
+      CHECK(state[5 * i + 2] < 1);
+      if (step == 0 && (i % 2 == 0 || i >= 4)) {
+        CHECK((i == 0 || i == 4 ? 1 : -1) * state[5 * i + 1] > 0);
+        CHECK(std::abs(state[5 * i + 3]) > 3);
+      }
+    }
+    for (int pole = 0; pole < 2; ++pole) {
+      double signal = 0, error = 0, charge_scale = 0;
+      std::array<double, 8> row_error{};
+      for (int j = 0; j < 8; ++j) {
+        const int y = pole ? g + nt - j : g + j;
+        for (int x = g; x < g + nr; ++x) {
+          auto i = Conf::idx(index_t<2>(x, y), ext);
+          const double q = (*rho)[0][i], d = (*div)[0][i];
+          if (exact_axis) CHECK((*current)[2][i] == 0);
+          REQUIRE(std::isfinite(d));
+          REQUIRE(std::isfinite(q));
+          row_error[j] = std::max(row_error[j], std::abs(d - q));
+          error = std::max(error, row_error[j]);
+          charge_scale = std::max(charge_scale, std::abs(double((*electrons)[0][i])) +
+                                               std::abs(double((*positrons)[0][i])));
+          signal = std::max(signal, std::abs(q));
+        }
+      }
+      CAPTURE(step, smooth, exact_axis, pole, signal, error, charge_scale,
+              row_error[0], row_error[1]);
+      REQUIRE(signal > 0);
+      CHECK(error < 4 * std::numeric_limits<Scalar>::epsilon() * charge_scale);
+    }
+  }
+}
+
+TEST_CASE("3D KS retains its half-cell absorbing polar buffer", "[gr2d][ks_axis3d]") {
+  using namespace Aperture;
+  using C = Config<3>;
+#if defined(__HIPCC__) || defined(__CUDACC__)
+  using P = exec_policy_gpu<C>;
+#else
+  using P = exec_policy_host<C>;
+#endif
+  auto& env = sim_env();
+  env.reset();
+  env.params().add("N", std::vector<int64_t>{8, 8, 4});
+  env.params().add("guard", std::vector<int64_t>{2, 2, 2});
+  env.params().add("size", std::vector<double>{0.2, M_PI, 2 * M_PI});
+  env.params().add("lower", std::vector<double>{0, 0, 0});
+  grid_ks_t<C> grid;
+  P::set_grid(grid);
+  coord_policy_gr_ks_sph<C> policy(grid);
+  particle_data_t particles(4, P::data_mem_type());
+  const auto ext = grid.extent();
+  for (int i = 0; i < 4; ++i) {
+    const auto idx = C::idx(index_t<3>(3, i < 2 ? 2 : 9, 3), ext);
+    ptc_append(typename P::exec_tag{}, particles, {0.5, i % 2 ? 0.75 : 0.25, 0.5},
+               {0, 0, 0}, idx.linear, 1, 0);
+  }
+  policy.clear_excluded_ptc(P{}, particles);
+  buffer<uint32_t> cells(4, P::data_mem_type());
+  P::launch([] LAMBDA(auto ptc, auto out) {
+    P::loop(0, 4, [&] LAMBDA(int i) { out[i] = ptc.cell[i]; });
+  }, particles, cells);
+  P::sync_stream();
+  cells.copy_to_host();
+  CHECK(cells[0] == empty_cell);
+  CHECK(cells[1] != empty_cell);
+  CHECK(cells[2] != empty_cell);
+  CHECK(cells[3] == empty_cell);
+}

@@ -162,38 +162,43 @@ class coord_policy_gr_ks_sph {
     vec_t<value_t, 3> x_global = new_x;
     // Both new_x and u are updated
     value_t dr;
-    if constexpr (Conf::dim == 2)
-      dr = gr_ks_geodesic_advance_2d(m_a, dt, new_x, context.p, is_photon,
-                                     m_picard_tol).dr;
-    else
-      dr = gr_ks_geodesic_advance(m_a, dt, new_x, context.p, is_photon);
-
     if constexpr (Conf::dim == 2) {
-      if (new_x[1] < 0.0) {
-        new_x[1] = -new_x[1];
-        new_x[2] += M_PI;
-        context.p[1] = -context.p[1];
-      } else if (new_x[1] >= M_PI) {
-        new_x[1] = 2.0 * M_PI - new_x[1];
-        new_x[2] -= M_PI;
-        context.p[1] = -context.p[1];
+      const auto advance = gr_ks_geodesic_advance_2d(
+          m_a, dt, new_x, context.p, is_photon, m_picard_tol);
+      dr = advance.dr;
+      const bool north = pos[1] == int(grid.guard[1]) &&
+                         math::abs(grid.lower[1]) < 0.1 * grid.delta[1];
+      const bool south = pos[1] == int(grid.guard[1] + grid.N[1] - 1) &&
+                         math::abs(grid.lower[1] + grid.sizes[1] - M_PI) <
+                             0.1 * grid.delta[1];
+      if (north || south) {
+        // At pi, subtracting two global fp32 angles can put the endpoint
+        // in a guard cell. Reflect in the original cell's local coordinate.
+        auto y = context.x[1] + advance.dtheta * grid.inv_delta[1];
+        const bool cross_north = north && y <= 0 && advance.dtheta < 0;
+        if (cross_north || (south && y >= 1 && advance.dtheta > 0)) {
+          y = cross_north ? -y : 1 - (y - 1);
+          context.p[1] = -context.p[1];
+          // The chart relabels phi by pi. It is not an azimuthal current:
+          // the depositor takes new_x[2] - x[2] for that component.
+          const value_t shift = cross_north ? value_t(M_PI) : -value_t(M_PI);
+          new_x[2] += shift;
+          context.x[2] += shift;
+        }
+        // The south endpoint belongs to the last physical half-open cell.
+        if (south && y == 1)
+          y = 1 - std::numeric_limits<value_t>::epsilon() / 2;
+        context.new_x[1] = y;
+        new_x[1] = grid.template coord<1>(pos[1], y);
+      } else {
+        context.new_x[1] = context.x[1] + (new_x[1] - x_global[1]) *
+                                              grid.inv_delta[1];
       }
     } else {
-      // // JM: Comment out this block to delete particles crossing theta_min/max boundaries.
-      // // Without reflection, particles will be deleted if they cross the theta_min or theta_max boundary
-      // // 3D: reflect at theta_min + 0.5*dtheta and theta_max - 0.5*dtheta to match
-      // // the field BC enforced at the half-cell-inward Yee-midpoint row.
-      // // Don't shift in phi -- true pole-crossing would need non-local
-      // // MPI exchange between pole-touching ranks, which isn't implemented.
-      // value_t th_lo = m_theta_min + 0.5f * grid.delta[1];
-      // value_t th_hi = m_theta_max - 0.5f * grid.delta[1];
-      // if (new_x[1] < th_lo) {
-      //   new_x[1] = 2.0 * th_lo - new_x[1];
-      //   context.p[1] = -context.p[1];
-      // } else if (new_x[1] >= th_hi) {
-      //   new_x[1] = 2.0 * th_hi - new_x[1];
-      //   context.p[1] = -context.p[1];
-      // }
+      dr = gr_ks_geodesic_advance(m_a, dt, new_x, context.p, is_photon);
+      context.new_x[1] = context.x[1] + (grid_type::from_theta(new_x[1]) -
+                                         grid_type::from_theta(x_global[1])) *
+                                            grid.inv_delta[1];
     }
     auto r = new_x[0];
     auto th = new_x[1];
@@ -205,11 +210,6 @@ class coord_policy_gr_ks_sph {
                                          grid_type::from_radius(x_global[0])) *
                                             grid.inv_delta[0];
     }
-    context.new_x[1] = context.x[1] + (grid_type::from_theta(new_x[1]) -
-                                       grid_type::from_theta(x_global[1])) *
-                                          grid.inv_delta[1];
-    
-    // if constexpr (Conf::dim == 2) {
     if (Conf::dim == 2) {
       context.new_x[2] = new_x[2];
     } else {
@@ -225,8 +225,12 @@ class coord_policy_gr_ks_sph {
     }
 
     // Update the energy of the particle for reference
-    if (store_energy)
-      context.gamma = Metric_KS::u0(m_a, r, th, context.p, is_photon);
+    if (store_energy) {
+      if constexpr (Conf::dim == 2)
+        context.gamma = ks_metric_2d<value_t>(m_a, r, th).u0(context.p, is_photon);
+      else
+        context.gamma = Metric_KS::u0(m_a, r, th, context.p, is_photon);
+    }
   }
 
   // Inline functions to be called in the photon update loop
@@ -298,6 +302,11 @@ class coord_policy_gr_ks_sph {
         J, Rho, rho_total, m_grid.get_grid_ptrs());
   }
 
+  vec_t<bool, 2> polar_flux_boundary() const {
+    return {math::abs(m_theta_min) < 0.1 * m_grid.delta[1],
+            math::abs(m_theta_max - M_PI) < 0.1 * m_grid.delta[1]};
+  }
+
   template <typename ExecPolicy>
   void filter_field(vector_field<Conf> &field,
                     typename Conf::multi_array_t &tmp,
@@ -306,7 +315,8 @@ class coord_policy_gr_ks_sph {
     filter_field_component<ExecPolicy>(field.at(0), tmp, m_grid.m_Ad[0],
                                        is_boundary, field.stagger(0), extend);
     filter_field_component<ExecPolicy>(field.at(1), tmp, m_grid.m_Ad[1],
-                                       is_boundary, field.stagger(1), extend);
+                                       is_boundary, field.stagger(1), extend,
+                                       polar_flux_boundary());
     filter_field_component<ExecPolicy>(field.at(2), tmp, m_grid.m_Ad[2],
                                        is_boundary, field.stagger(2), extend);
   }
@@ -325,21 +335,14 @@ class coord_policy_gr_ks_sph {
   void filter_current_pass(filter_planes ports, int count, typename Conf::multi_array_t& carry,
                            const vec_t<bool, 4>& boundary, int extend) const {
     ports.inner_excision = m_inner_excision && boundary[0];
+    ports.polar_flux = polar_flux_boundary();
     filter_ks_batch(ExecPolicy{}, ports, count, carry, m_grid, boundary, extend);
   }
 
-  // Delete particles (or photons) sitting inside the half-cell-wide buffer
-  // at the theta boundaries. The buffer is the region between the simulation
-  // theta_min/theta_max surfaces and the Yee-midpoint row one half-cell inward
-  // where field BCs and particle reflection are enforced. With reflection
-  // active this is effectively a no-op; with reflection commented out it
-  // absorbs particles that drift into / through the axis, restoring the same
-  // "particles past the boundary are deleted" behavior the old theta_min /
-  // theta_max boundary gave us.
-  //
-  // Coord-system assumption: new_x[1] is theta directly. See
-  // project_ptc_theta_reflection_assumption memory note.
-  template <typename ExecPolicy, typename PtcType>
+  // Only 3D has a half-cell absorbing polar buffer. In 2D, move_ptc
+  // reflects trajectories at the true poles before current deposition.
+  template <typename ExecPolicy, typename PtcType, int Dim = Conf::dim,
+            std::enable_if_t<Dim == 3, int> = 0>
   void clear_excluded_ptc(ExecPolicy, PtcType &ptc) const {
     value_t th_lo = m_theta_min + 0.5f * m_grid.delta[1];
     value_t th_hi = m_theta_max - 0.5f * m_grid.delta[1];

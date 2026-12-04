@@ -25,6 +25,7 @@
 #include "systems/data_exporter.h"
 #include "systems/gather_tracked_ptc.h"
 #include "systems/policies/exec_policy_dynamic.hpp"
+#include "utils/hdf_wrapper.h"
 
 using namespace Aperture;
 
@@ -144,6 +145,26 @@ TEST_CASE("Writing and reading snapshot", "[snapshot][snapshot_prefix]") {
   auto exporter = env.register_system<data_exporter<Conf, exec_policy_dynamic>>(grid, &comm);
 
   env.init();
+
+  // Check the writer of shared metadata and a subset read on a serial handle.
+  const std::string metadata_path = "Data/root_metadata.h5";
+  {
+    auto file = hdf_create(metadata_path, H5CreateMode::trunc_parallel);
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    const int bounds[] = {rank + 7, rank + 13};
+    file.write(rank + 5, "step");
+    file.write(bounds, 2, "bounds");
+  }
+  {
+    H5File file(metadata_path, H5OpenMode::read_only);
+    CHECK(file.read_scalar<int>("step") == 5);
+    int values[] = {-1, -1, -1};
+    file.read_subset(values, 3, "bounds", 0, 2, 1);
+    CHECK(values[0] == -1);
+    CHECK(values[1] == 7);
+    CHECK(values[2] == 13);
+  }
 
   fs->set_values(0, [](auto x1, auto x2, auto x3) { return 3.0f; });
   fv->set_values(0, [](auto x1, auto x2, auto x3) {

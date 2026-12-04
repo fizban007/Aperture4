@@ -36,7 +36,7 @@ H5File::write(T value, const std::string& name) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     if (rank != 0) H5Sselect_none(dataspace_id);
   }
-  auto status = H5Dwrite(dataset_id, h5datatype<T>(), H5S_ALL, H5S_ALL,
+  auto status = H5Dwrite(dataset_id, h5datatype<T>(), dataspace_id, dataspace_id,
                          H5P_DEFAULT, &value);
   H5Dclose(dataset_id);
   H5Sclose(dataspace_id);
@@ -99,8 +99,9 @@ H5File::write(const T* array, size_t size, const std::string& name) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     if (rank != 0) H5Sselect_none(dataspace_id);
   }
-  auto status = H5Dwrite(dataset_id, h5datatype<T>(), H5S_ALL, H5S_ALL,
-                         H5P_DEFAULT, array);
+  if (size != 0)
+    H5Dwrite(dataset_id, h5datatype<T>(), dataspace_id, dataspace_id,
+             H5P_DEFAULT, array);
   H5Dclose(dataset_id);
   H5Sclose(dataspace_id);
 }
@@ -172,8 +173,8 @@ void
 H5File::write_parallel(const T* array, size_t array_size, size_t len_total,
                        size_t idx_dst, size_t len, size_t idx_src,
                        const std::string& name) {
-  if (len == 0 && len_total == 0) {
-    write(array, array_size, name);
+  if (len_total == 0) {
+    write(array, 0, name);
     return;
   }
 
@@ -187,19 +188,16 @@ H5File::write_parallel(const T* array, size_t array_size, size_t len_total,
       H5Dcreate2(m_file_id, name.c_str(), h5datatype<T>(), filespace_id,
                  H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
 
-  hsize_t offsets[1], offsets_l[1], out_dim[1];
-  hsize_t count[1], stride[1];
-  // count[0] = ((len == 0 && len_total == 0) ? 0 : 1);
-  count[0] = 1;
-  stride[0] = 1;
-  offsets[0] = idx_dst;
-  offsets_l[0] = idx_src;
-  out_dim[0] = len;
-
-  H5Sselect_hyperslab(filespace_id, H5S_SELECT_SET, offsets, stride, count,
-                      out_dim);
-  H5Sselect_hyperslab(memspace_id, H5S_SELECT_SET, offsets_l, stride, count,
-                      out_dim);
+  if (len != 0) {
+    hsize_t file_start = idx_dst, mem_start = idx_src, count = len;
+    H5Sselect_hyperslab(filespace_id, H5S_SELECT_SET, &file_start, nullptr,
+                        &count, nullptr);
+    H5Sselect_hyperslab(memspace_id, H5S_SELECT_SET, &mem_start, nullptr,
+                        &count, nullptr);
+  } else {
+    H5Sselect_none(filespace_id);
+    H5Sselect_none(memspace_id);
+  }
 
   auto plist_id = H5Pcreate(H5P_DATASET_XFER);
   H5Pset_dxpl_mpio(plist_id, H5FD_MPIO_COLLECTIVE);
@@ -403,23 +401,19 @@ H5File::read_subset(T* array, size_t array_size, const std::string& name,
 
   auto memspace = H5Screate_simple(1, array_dims, NULL);
 
-  hsize_t offsets[1] = {1};
-  hsize_t offsets_l[1] = {1};
-  hsize_t out_dim[1] = {1};
-  hsize_t count[1] = {1};
-  hsize_t stride[1] = {1};
-
-  offsets[0] = idx_src;
-  offsets_l[0] = idx_dst;
-  out_dim[0] = len;
-
-  H5Sselect_hyperslab(dataspace, H5S_SELECT_SET, offsets, stride, count,
-                      out_dim);
-  H5Sselect_hyperslab(memspace, H5S_SELECT_SET, offsets_l, stride, count,
-                      out_dim);
+  if (len != 0) {
+    hsize_t file_start = idx_src, mem_start = idx_dst, count = len;
+    H5Sselect_hyperslab(dataspace, H5S_SELECT_SET, &file_start, nullptr, &count,
+                        nullptr);
+    H5Sselect_hyperslab(memspace, H5S_SELECT_SET, &mem_start, nullptr, &count,
+                        nullptr);
+  } else {
+    H5Sselect_none(dataspace);
+    H5Sselect_none(memspace);
+  }
 
   auto plist_id = H5Pcreate(H5P_DATASET_XFER);
-  H5Pset_dxpl_mpio(plist_id, H5FD_MPIO_COLLECTIVE);
+  if (m_is_parallel) H5Pset_dxpl_mpio(plist_id, H5FD_MPIO_COLLECTIVE);
   auto status =
       H5Dread(dataset, h5datatype<T>(), memspace, dataspace, plist_id, array);
 

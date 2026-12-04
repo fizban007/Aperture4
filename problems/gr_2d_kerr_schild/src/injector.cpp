@@ -128,6 +128,9 @@ bh_injector<Conf>::init() {
   params.get_value("inj_rate", m_inj_rate);
   params.get_value("inj_prob", m_inj_prob);
   params.get_value("inj_pairs_per_cell", m_pairs_per_cell);
+  params.get_value("inj_floor_pairs_per_cell", m_floor_pairs_per_cell);
+  if (m_floor_pairs_per_cell < 0)
+    throw std::invalid_argument("inj_floor_pairs_per_cell must be nonnegative");
   params.get_value("inj_kT_par", m_kT_par);
   if (!(m_kT_par >= 0) || !std::isfinite(m_kT_par))
     throw std::invalid_argument("inj_kT_par must be finite and nonnegative");
@@ -185,6 +188,7 @@ bh_injector<Conf>::update(double dt, uint32_t step) {
   auto me = m_e;
   auto mass_per_charge = m_mass_per_charge;
   auto prob = m_inj_prob;
+  const value_t floor_pairs = m_floor_pairs_per_cell;
   const bool rate_limited = m_inj_rate > 0;
   value_t rate_cap = m_inj_rate * (dt * m_rho_interval);
   auto species = Rho.size();
@@ -235,14 +239,28 @@ bh_injector<Conf>::update(double dt, uint32_t step) {
           auto target = std::max(density_floor,
                                  sigma_thr > 0 ? b2 / sigma_thr : value_t(0));
           if (!(target > mass)) return;
-          auto need = (target - mass) / (2 * me);
-          auto amount = rate_limited ? std::min(need, rate_cap) : need;
-          auto p = rate_limited
-                       ? std::min(value_t(1), std::max(prob, amount / need))
-                       : prob;
+          auto event_mass = target - mass;
+          if (floor_pairs > 0) {
+            const auto quantum = target / floor_pairs;
+            if (event_mass < quantum) return;
+            event_mass = quantum;
+          }
+          auto pairs = event_mass / (2 * me);
+          if (floor_pairs > 0 && !(pairs > 0)) return;
+          auto p = prob;
+          if (rate_limited) {
+            const auto capped = std::min(pairs, rate_cap);
+            if (floor_pairs > 0) {
+              // A whole quantum per success: throttle the event frequency.
+              p = capped / pairs;
+            } else {
+              p = std::min(value_t(1), std::max(prob, capped / pairs));
+              pairs = std::min(pairs, capped / p);
+            }
+          }
           if (p < 1 && rng.template uniform<value_t>() >= p) return;
           counts[idx] = 1;
-          delta[idx] = rate_limited ? std::min(need, amount / p) : need;
+          delta[idx] = pairs;
         });
       },
       B, D, Rho, m_num_per_cell, m_delta_n_per_cell, m_rng_states);

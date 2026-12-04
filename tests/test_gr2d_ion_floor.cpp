@@ -103,8 +103,10 @@ TEST_CASE(
     "KS floor uses fresh total fields, species mass and the charge cadence",
     "[bh_floor]") {
   int64_t cells = 16;
+  int64_t quanta = 0;
   SECTION("16 x 16") {}
   SECTION("32 x 32") { cells = 32; }
+  SECTION("Quantum follows the local magnetic target") { quanta = 4; }
   for (bool ion_units : {false, true}) {
     configure(ion_units);
     auto& env = sim_env();
@@ -115,6 +117,7 @@ TEST_CASE(
     p.add("inj_start_time", 4.0);
     p.add("inj_threshold", 0.1);
     p.add("inj_pairs_per_cell", int64_t(3));
+    if (quanta) p.add("inj_floor_pairs_per_cell", quanta);
     FloorGrid f;
     auto& ptc = data<particle_data_t>("particles");
     auto& injected = data<scalar_field<Conf>>("pair_injected")[0];
@@ -152,7 +155,7 @@ TEST_CASE(
     f.injector.update(0.01, 30);
     REQUIRE(ptc.number() == 6);
     auto deficit = target - ion_ratio * ion[idx];
-    auto delta = deficit / (2 * me);
+    auto delta = (quanta ? target / quanta : deficit) / (2 * me);
     CHECK(injected[idx] == Catch::Approx(2 * delta));
     double expected_charge = 0;
     for (int i = 0; i < 6; ++i) {
@@ -183,6 +186,53 @@ TEST_CASE(
       deposited_charge += rp[v] * f.grid.m_Ad[2][v] / f.grid.cell_size();
     }
     CHECK(deposited_charge == Catch::Approx(expected_charge));
+  }
+}
+
+TEST_CASE("KS floor quantizes the local target independently of macro pair count",
+          "[bh_floor][floor_quantum]") {
+  int quanta = 4;
+  SECTION("One target quantum per event") {}
+  SECTION("Omitting the parameter fills the deficit") { quanta = -1; }
+  SECTION("Explicit zero fills the deficit") { quanta = 0; }
+  configure(true);  // q_e = 2, m_e = 0.25, m_i / q_e = 1
+  auto& p = sim_env().params();
+  if (quanta >= 0) p.add("inj_floor_pairs_per_cell", int64_t(quanta));
+  p.add("inj_pairs_per_cell", int64_t(3));
+  p.add("inj_start_time", 0.);
+  p.add("sigma_threshold", 0.);
+  p.add("inj_density_floor", 8.);
+  FloorGrid f;
+  auto& ptc = data<particle_data_t>("particles");
+  auto& ion = data<scalar_field<Conf>>("Rho_i")[0];
+  auto& injected = data<scalar_field<Conf>>("pair_injected")[0];
+  const index_t<2> pos(9, 10);
+  const auto idx = Conf::idx(pos, f.grid.extent());
+  ion.assign(8);
+  // Just below the required deficit, exactly one quantum, and four quanta.
+  for (Scalar mass : {std::nextafter(Scalar(6), Scalar(8)), Scalar(6), Scalar(0)}) {
+    CAPTURE(quanta, mass);
+    ion[idx] = mass;
+    const auto start = ptc.number();
+    const auto previous = injected[idx];
+    f.injector.update(1., 0);
+    if (quanta > 0 && mass > 6) {
+      REQUIRE(ptc.number() == start);
+      CHECK(injected[idx] == previous);
+      continue;
+    }
+    const Scalar event_mass = quanta > 0 ? 2 : 8 - mass;
+    const Scalar delta_n = event_mass / (2 * Scalar(0.25));
+    REQUIRE(ptc.number() == start + 6);
+    CHECK(injected[idx] == previous + 2 * delta_n);
+    for (auto i = start; i < ptc.number(); ++i) {
+      const auto r = grid_ks_t<Conf>::radius(f.grid.coord(0, pos[0], ptc.x1[i]));
+      const auto th = f.grid.coord(1, pos[1], ptc.x2[i]);
+      CHECK(ptc.cell[i] == idx.linear);
+      CHECK(get_ptc_type(ptc.flag[i]) == (i - start) % 2);
+      CHECK(ptc.weight[i] == Catch::Approx(delta_n / 3 * r *
+                                           Metric_KS::sqrt_gamma(f.grid.a, r, th)));
+    }
   }
 }
 
@@ -233,7 +283,10 @@ TEST_CASE("KS floor rate, radial and polar cuts use physical coordinates",
 
 TEST_CASE("Thinned KS injection preserves the mean rate without overshoot",
           "[bh_floor]") {
-  for (double rate : {0., 0.25, 1.5}) {
+  bool quantized = false;
+  SECTION("Legacy deficit weights") {}
+  SECTION("Fixed quantum weights") { quantized = true; }
+  for (double rate : {0., 0.0625, 0.25, 1.5}) {
     configure(true);  // m_e = 0.25, so a unit mass deficit needs two pairs.
     auto& p = sim_env().params();
     p.add("sigma_threshold", 0.0);
@@ -241,12 +294,14 @@ TEST_CASE("Thinned KS injection preserves the mean rate without overshoot",
     p.add("inj_start_time", 0.);
     p.add("inj_rate", rate);
     p.add("inj_prob", 0.5);
+    if (quantized) p.add("inj_floor_pairs_per_cell", int64_t(4));
     FloorGrid f;
     auto& ptc = data<particle_data_t>("particles");
     auto& injected = data<scalar_field<Conf>>("pair_injected")[0];
-    const double need = 2;
-    const double p_eff = rate > 0 ? std::max(0.5, rate / need) : 0.5;
-    const double per_trigger = rate > 0 ? rate / p_eff : need;
+    const double need = quantized ? 0.5 : 2.;
+    const double fraction = std::min(1., rate / need);
+    const double p_eff = rate <= 0 ? 0.5 : (quantized ? fraction : std::max(0.5, fraction));
+    const double per_trigger = rate > 0 && !quantized ? rate / p_eff : need;
     const auto live = coord_policy_gr_ks_sph<Conf>::make_inj_pos_validator();
     size_t eligible = 0;
     for (auto idx : injected.indices()) {
@@ -277,7 +332,7 @@ TEST_CASE("Thinned KS injection preserves the mean rate without overshoot",
     auto n = eligible * steps;
     double deviation = std::abs(triggers - n * p_eff);
     CAPTURE(rate, n, triggers);
-    REQUIRE(deviation < 6 * std::sqrt(n * p_eff * (1 - p_eff)));
+    REQUIRE(deviation <= 6 * std::sqrt(n * p_eff * (1 - p_eff)));
   }
 }
 

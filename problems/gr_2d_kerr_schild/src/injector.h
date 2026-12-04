@@ -51,6 +51,7 @@ class bh_injector : public system_t {
   value_t m_inj_rate = 0, m_inj_prob = 1, m_tracked_fraction = 0;
   double m_kT_par = 0;  // k_B T_parallel / (m_e c^2)
   int m_pairs_per_cell = 1;
+  int64_t m_floor_pairs_per_cell = 0;  // Mass quanta per local target; 0 fills the deficit.
   uint32_t m_rho_interval = 1;
   value_t m_e, m_theta_lo, m_theta_hi;
   vec_t<value_t, max_ptc_types> m_mass_per_charge;

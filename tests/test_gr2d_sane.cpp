@@ -4,6 +4,8 @@
 #include "systems/policies/exec_policy_dynamic.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 using namespace Aperture;
 
@@ -181,6 +183,96 @@ TEST_CASE("SANE torus seeds two closed Yee flux loops", "[gr2d_sane]") {
   CHECK(std::abs(1 - cross * cross / (unorm * flux_norm)) < 1e-9);
   CHECK(outside < 2e-6 * positive);
 
+  auto snapshot = [&]() {
+    std::vector<T> values;
+    for (int k = 0; k < 3; ++k)
+      values.insert(values.end(), b[k].host_ptr(),
+                    b[k].host_ptr() + b[k].size());
+    return values;
+  };
+  auto original = snapshot();
+  params.add("torus_loop_taper_r", 0.0);
+  params.add("torus_guide_kappa", 0.0);
+  REQUIRE(init_sane_torus_field(b, grid, orbit, -0.2));
+  b.copy_to_host();
+  CHECK(std::memcmp(original.data(), snapshot().data(),
+                    original.size() * sizeof(T)) == 0);
+
+  params.add("torus_loop_taper_r", 8.0);
+  params.add("torus_loop_taper_width", 0.55);
+  REQUIRE(init_sane_torus_field(b, grid, orbit, -0.2));
+  b.copy_to_host();
+  auto tapered = snapshot();
+  REQUIRE(tapered != original);
+  double center_peak = 0;
+  unorm = cross = flux_norm = max_div_flux = max_face_flux = bmax = 0;
+  for (int i = i0; i < i0 + grid.N[0]; ++i) {
+    double radial = (r_at(i) / 11) * std::log(r_at(i) / 11) /
+                    (1 + std::exp((8.0 - r_at(i)) / 0.55));
+    double aphi = 0;
+    for (int j = j0; j < j0 + grid.N[1]; ++j) {
+      double excess =
+          std::max(0., reference(r_at(i), th_at(j)).rho / peak_rho - 0.4);
+      double shape = radial * excess * excess;
+      unorm += shape * shape;
+      cross += shape * aphi;
+      flux_norm += aphi * aphi;
+      double r = r_at(i + 0.5), th = th_at(j + 0.5);
+      double h = r * r + square(orbit.a * std::cos(th));
+      auto idx = grid.get_idx(i, j);
+      double br = 0.5 * (b[0][idx] + b[0][idx.inc_x()]);
+      double bt = 0.5 * (b[1][idx] + b[1][idx.inc_y()]);
+      bmax = std::max(bmax, (1 + 2 * r / h) * br * br + h * bt * bt);
+      center_peak =
+          std::max(center_peak, reference(r, th).rho / peak_rho - 0.4);
+      double fr = flux(0, i, j), ft = flux(1, i, j);
+      max_div_flux = std::max(max_div_flux, std::abs(flux(0, i + 1, j) - fr +
+                                                     flux(1, i, j + 1) - ft));
+      max_face_flux = std::max({max_face_flux, std::abs(fr), std::abs(ft)});
+      aphi += fr;
+    }
+  }
+  CHECK(cross < 0);
+  CHECK(std::abs(1 - cross * cross / (unorm * flux_norm)) < 1e-9);
+  CHECK(std::abs(std::sqrt(bmax) - 0.2) < 2e-6);
+  CHECK(max_div_flux / max_face_flux < 4 * std::numeric_limits<T>::epsilon());
+  REQUIRE(center_peak > 0);
+  for (double kappa : {0.71, -1.0}) {
+    params.add("torus_guide_kappa", kappa);
+    REQUIRE(init_sane_torus_field(b, grid, orbit, -0.2));
+    b.copy_to_host();
+    for (int k = 0; k < 2; ++k)
+      CHECK(std::memcmp(b[k].host_ptr(), tapered.data() + k * b[k].size(),
+                        b[k].size() * sizeof(T)) == 0);
+    double max_error = 0, max_guide = 0, leakage = 0;
+    for (auto idx : b[2].indices()) {
+      auto pos = get_pos(idx, grid.extent());
+      double r = r_at(pos[0] + 0.5), th = th_at(pos[1] + 0.5);
+      double excess = reference(r, th).rho / peak_rho - 0.4;
+      double s2 = square(std::sin(th)),
+             h = r * r + square(orbit.a * std::cos(th));
+      double gpp = s2 * (r * r + orbit.a * orbit.a * (1 + 2 * r * s2 / h));
+      double guide = std::sqrt(gpp) * b[2][idx];
+      REQUIRE(std::isfinite(guide));
+      if (excess <= 0) leakage = std::max(leakage, std::abs(guide));
+      max_error = std::max(
+          max_error,
+          std::abs(guide +
+                   0.2 * kappa * square(std::max(0., excess) / center_peak)));
+      max_guide = std::max(max_guide, std::abs(guide));
+    }
+    CHECK(leakage == 0);
+    CHECK(max_error < 2e-6);
+    CHECK(std::abs(max_guide - std::abs(0.2 * kappa)) < 2e-6);
+  }
+  params.add("torus_loop_taper_width", 0.0);
+  REQUIRE_THROWS_AS(init_sane_torus_field(b, grid, orbit, 0.45),
+                    std::invalid_argument);
+  params.add("torus_loop_taper_width", 1.0);
+  params.add("torus_guide_kappa", std::numeric_limits<double>::infinity());
+  REQUIRE_THROWS_AS(init_sane_torus_field(b, grid, orbit, 0.45),
+                    std::invalid_argument);
+  params.add("torus_guide_kappa", 0.0);
   params.add("torus_loop_r0", 100.0);
   REQUIRE_THROWS_AS(init_sane_torus_field(b, grid, orbit, 0.45),
                     std::runtime_error);

@@ -42,6 +42,16 @@ init_sane_torus_field(vector_field<Config<2>>& b,
   double p = option("torus_loop_p", 8.0);
   double cut = option("torus_loop_rho_c", 0.15);
   double r0 = option("torus_loop_r0", 0.0);
+  // Zero radius leaves A_phi unchanged. Both lengths are in units of M.
+  double taper_r = option("torus_loop_taper_r", 0.0);
+  double taper_w = option("torus_loop_taper_width", 1.0);
+  // Signed peak added guide amplitude / Bp in the KS Eulerian frame.
+  double kappa = option("torus_guide_kappa", 0.0);
+  if (!std::isfinite(taper_r) || taper_r < 0 ||
+      !std::isfinite(taper_w) || taper_w <= 0 || !std::isfinite(kappa))
+    throw std::invalid_argument(
+        "SANE guide and taper require finite kappa, taper radius >= 0 "
+        "and taper width > 0");
   if (!std::isfinite(q) || !std::isfinite(p) || p <= 1 ||
       !(cut >= 0 && cut < 1) || !std::isfinite(r0) || r0 < 0 ||
       !std::isfinite(bp) || !(orbit.temp > 0))
@@ -106,10 +116,16 @@ init_sane_torus_field(vector_field<Config<2>>& b,
 
   // (r/r0)^q absorbs a constant into A0 and keeps the unit-amplitude
   // potential well scaled. The same corner value enters both Yee fluxes.
-  double extrema[3] = {};  // Positive lobe, negative lobe, maximum |B_p|^2.
+  // Positive lobe, negative lobe, peak |B_p|^2, peak guide excess at centers.
+  double extrema[4] = {};
   bool invalid = false;
   for (int i = 0; i <= nx; ++i) {
     double radial = std::pow(radii[i] / r0, q) * std::log(radii[i] / r0);
+    if (taper_r > 0) {
+      double x = (radii[i] - taper_r) / taper_w;
+      double e = std::exp(-std::abs(x));
+      radial *= (x >= 0 ? 1.0 : e) / (1.0 + e);
+    }
     for (int j = 0; j <= ny; ++j) {
       double excess = at(i, j) / peak - cut;
       double value = excess > 0 ? radial * std::pow(excess, p) : 0;
@@ -137,23 +153,41 @@ init_sane_torus_field(vector_field<Config<2>>& b,
       double b2 = (1 + 2 * r / h) * br * br + h * bt * bt;
       invalid |= !std::isfinite(b2);
       extrema[2] = std::max(extrema[2], b2);
+      if (kappa != 0)
+        extrema[3] = std::max(extrema[3], density(r, th) / peak - cut);
     }
   }
   if (invalid) extrema[2] = std::numeric_limits<double>::infinity();
   if (mpi)
-    MPI_Allreduce(MPI_IN_PLACE, extrema, 3, MPI_DOUBLE, MPI_MAX,
+    MPI_Allreduce(MPI_IN_PLACE, extrema, kappa != 0 ? 4 : 3, MPI_DOUBLE, MPI_MAX,
                   MPI_COMM_WORLD);
   if (!(extrema[0] > 0 && extrema[1] > 0 && extrema[2] > 0 &&
         std::isfinite(extrema[2])))
     throw std::runtime_error(
         "SANE field needs two resolved, finite lobes on opposite sides of r0");
 
+  if (kappa != 0 && !(extrema[3] > 0))
+    throw std::runtime_error("SANE guide has no resolved torus center");
   double scale = bp / std::sqrt(extrema[2]);
   for (auto idx : b[0].indices()) {
     auto pos = get_pos(idx, grid.extent());
     b[0][idx] = scale * face(0, pos[0], pos[1]);
     b[1][idx] = scale * face(1, pos[0], pos[1]);
     b[2][idx] = 0;
+    if (kappa != 0) {
+      // B^phi lives at the (r, theta) cell center. The squared positive
+      // excess has zero slope at cutoff. A unit vector along the axial
+      // Killing direction has phi component 1/sqrt(gamma_phi_phi).
+      int i = pos[0];
+      double r = std::sqrt(radii[i] * radii[i + 1]);
+      double th = theta(pos[1]) + 0.5 * grid.delta[1];
+      double excess = density(r, th) / peak - cut;
+      if (excess > 0) {
+        double gpp = Metric_KS::spatial<double>::g_33(
+            orbit.a, r, std::sin(th), std::cos(th));
+        b[2][idx] = (kappa * bp) * square(excess / extrema[3]) / std::sqrt(gpp);
+      }
+    }
   }
   b.copy_to_device();
   Logger::print_info(

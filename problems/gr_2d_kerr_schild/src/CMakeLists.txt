@@ -31,6 +31,7 @@
 
 add_aperture_library(gr_2d_kerr_schild
   "injector.cpp"
+  "torus_sane.cpp"
   "density_floor_injector.cpp"
   "initial_condition.cpp")
 

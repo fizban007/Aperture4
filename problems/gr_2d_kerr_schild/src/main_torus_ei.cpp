@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "torus_sane.h"
 #include "core/cuda_control.h"
 #include "core/enum_types.h"
 #include "framework/config.h"
@@ -145,12 +146,9 @@ namespace Aperture {
     Scalar Sigmav = Sigma(r, th, a);
     Scalar Av = A(r, th, a);
     Scalar sinth = math::sin(th);
-    Scalar prefactor = 2.0 * M_PI * Temp/math::sqrt(Deltav* sinth * sinth);
-    Scalar Eminv = Emin(r, th, a, Lz);
-    Scalar blS_t = prefactor * ( (Temp-Emax) * math::exp( -(Emax-E0)/Temp) - (Temp-Eminv) * math::exp( -(Eminv-E0)/Temp) );
-    Scalar blS_phi = prefactor * (math::exp( -(Eminv-E0)/Temp) - math::exp( -(Emax-E0)/Temp) );
-    Scalar blSt= - (Av * blS_t + 2.0 * a * r * blS_phi)/(Deltav * Sigmav);
-    return Metric_KS::alpha(a, r, th) * blSt;
+    return torus_density_moment(r, a, Deltav, Sigmav, Av, sinth,
+                                Metric_KS::alpha(a, r, th), Emin(r, th, a, Lz),
+                                E0, Emax, Temp);
   }
 
 }  // namespace Aperture
@@ -214,6 +212,10 @@ main(int argc, char  * argv[]) {
   env.get_data("E0", &D0);
   env.get_data("Bdelta", &B);
   env.get_data("Edelta", &D);
+
+  if (init_sane_torus_field(*B, grid, {spin, r_lower, r_max, E0, Emax, Lz, temp}, Bp)) {
+    solver->assemble_total_fields();
+  }
 
 //magnetic field loop
 // exec_policy_dynamic<Conf>::launch(

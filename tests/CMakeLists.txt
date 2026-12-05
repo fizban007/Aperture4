@@ -251,6 +251,12 @@ if(MPIEXEC_EXECUTABLE)
   endforeach()
 endif()
 
+if(TARGET gr_2d_kerr_schild)
+  add_aperture_executable(test_gr2d_sane test_gr2d_sane.cpp)
+  target_link_libraries(test_gr2d_sane gr_2d_kerr_schild Catch2::Catch2WithMain)
+  aperture_add_test(gr2d_sane TARGET test_gr2d_sane LABEL unit TIMEOUT 120)
+endif()
+
 aperture_add_test(unit_tests TARGET tests LABEL unit TIMEOUT 1800)
 if(NOT (use_cuda OR use_hip))
   if(TARGET gr_2d_kerr_schild)

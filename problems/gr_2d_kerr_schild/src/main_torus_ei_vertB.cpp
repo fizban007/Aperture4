@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "torus_sane.h"
 #include "core/cuda_control.h"
 #include "core/enum_types.h"
 #include "framework/config.h"
@@ -201,12 +202,9 @@ namespace Aperture {
     Scalar Sigmav = Sigma(r, th, a);
     Scalar Av = A(r, th, a);
     Scalar sinth = math::sin(th);
-    Scalar prefactor = 2.0 * M_PI * Temp/math::sqrt(Deltav* sinth * sinth);
-    Scalar Eminv = Emin(r, th, a, Lz);
-    Scalar blS_t = prefactor * ( (Temp-Emax) * math::exp( -(Emax-E0)/Temp) - (Temp-Eminv) * math::exp( -(Eminv-E0)/Temp) );
-    Scalar blS_phi = prefactor * (math::exp( -(Eminv-E0)/Temp) - math::exp( -(Emax-E0)/Temp) );
-    Scalar blSt= - (Av * blS_t + 2.0 * a * r * blS_phi)/(Deltav * Sigmav);
-    return Metric_KS::alpha(a, r, th) * blSt;
+    return torus_density_moment(r, a, Deltav, Sigmav, Av, sinth,
+                                Metric_KS::alpha(a, r, th), Emin(r, th, a, Lz),
+                                E0, Emax, Temp);
   }
 
 //   template <typename Conf> void magnetic_loop(vector_field<Conf> &B0, vector_field<Conf> &D0, const grid_ks_t<Conf> &grid) {
@@ -314,7 +312,7 @@ main(int argc, char  * argv[]) {
     env.register_system<radiative_transfer<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph,
                                            default_radiation_scheme_gr>>(grid, &comm);
   }
-  env.register_system<field_solver_mod<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
+  auto solver = env.register_system<field_solver_mod<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid, &comm);
   if (use_bh_injector) env.register_system<bh_injector<Conf>>(grid);
   auto exporter  = env.register_system<data_exporter<Conf, exec_policy_dynamic>>(grid, &comm);
 
@@ -349,9 +347,11 @@ main(int argc, char  * argv[]) {
   env.get_data("Bdelta", &B);
   env.get_data("Edelta", &D);
 
-
-  // initial_vacuum_wald_limited(*B0, *D0, grid, r_lower*0.95, 1000.0);
-  initial_vacuum_wald_limited(*B0, *D0, grid, 0.0, 1000.0);
+  if (init_sane_torus_field(*B, grid, {spin, r_lower, r_max, E0, Emax, Lz, temp}, Bp)) {
+    solver->assemble_total_fields();
+  } else {
+    initial_vacuum_wald_limited(*B0, *D0, grid, 0.0, 1000.0);
+  }
 
 //magnetic field loop
 // exec_policy_dynamic<Conf>::launch(

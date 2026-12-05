@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "torus_sane.h"
 #include "core/cuda_control.h"
 #include "core/enum_types.h"
 #include "framework/config.h"
@@ -145,12 +146,9 @@ namespace Aperture {
     Scalar Sigmav = Sigma(r, th, a);
     Scalar Av = A(r, th, a);
     Scalar sinth = math::sin(th);
-    Scalar prefactor = 2.0 * M_PI * Temp/math::sqrt(Deltav* sinth * sinth);
-    Scalar Eminv = Emin(r, th, a, Lz);
-    Scalar blS_t = prefactor * ( (Temp-Emax) * math::exp( -(Emax-E0)/Temp) - (Temp-Eminv) * math::exp( -(Eminv-E0)/Temp) );
-    Scalar blS_phi = prefactor * (math::exp( -(Eminv-E0)/Temp) - math::exp( -(Emax-E0)/Temp) );
-    Scalar blSt= - (Av * blS_t + 2.0 * a * r * blS_phi)/(Deltav * Sigmav);
-    return Metric_KS::alpha(a, r, th) * blSt;
+    return torus_density_moment(r, a, Deltav, Sigmav, Av, sinth,
+                                Metric_KS::alpha(a, r, th), Emin(r, th, a, Lz),
+                                E0, Emax, Temp);
   }
 
 }  // namespace Aperture
@@ -215,57 +213,61 @@ main(int argc, char  * argv[]) {
   env.get_data("Bdelta", &B);
   env.get_data("Edelta", &D);
 
-//magnetic field loop
-exec_policy_dynamic<Conf>::launch(
-    [Bp, E0, Emax, Lz, temp, spin, max_density] LAMBDA(auto B, auto D, auto a) {
-      auto &grid = exec_policy_dynamic<Conf>::grid();
-      auto ext = grid.extent();
-      exec_policy_dynamic<Conf>::loop(
-          Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
-            auto pos = get_pos(idx, ext);
-            auto r = grid_ks_t<Conf>::radius(
-                grid.template coord<0>(pos[0], false));
-            auto r_s =
-                grid_ks_t<Conf>::radius(grid.template coord<0>(pos[0], true));
-            auto th =
-                grid_ks_t<Conf>::theta(grid.template coord<1>(pos[1], false));
-            auto th_s =
-                grid_ks_t<Conf>::theta(grid.template coord<1>(pos[1], true));
-            if (math::abs(th_s) < TINY){th_s = (th_s < 0.0f ? -1.0f : 1.0f) * 0.01 * grid.delta[1];}
-            Scalar prefactor =  Bp / max_density / math::sqrt( ksDetGamma(r_s,th_s,spin) );
-            Scalar eps = 1e-4;//come up with a better standard for this. 
-            Scalar rho = torus_Density(r_s, th_s, spin, E0, Emax, temp, Lz);
-            // if(rho/max_density > 0.4){//cut off to avoid magnetization blow up 
-            if (rho/max_density > 0.001) {
-              Scalar A_rplus = A_smooth(torus_Density(r+eps,th_s,spin, E0, Emax, temp, Lz) / max_density, 0.1, 30.0);
-              Scalar A_rminus = A_smooth(torus_Density(r-eps,th_s,spin, E0, Emax, temp, Lz) / max_density, 0.1, 30.0);
-              // Scalar dAdr = (torus_Density(r+eps,th_s,spin, E0,Emax, temp, Lz)-
-              //             torus_Density(r-eps,th_s,spin, E0,Emax, temp, Lz))/(2.0 * eps);
-              Scalar dAdr = (A_rplus - A_rminus)/(2.0 * eps);
-              Scalar A_thplus = A_smooth(torus_Density(r_s,th+eps,spin, E0, Emax, temp, Lz) / max_density, 0.1, 30.0);
-              Scalar A_thminus = A_smooth(torus_Density(r_s,th-eps,spin, E0, Emax, temp, Lz) / max_density, 0.1, 30.0);
-              // Scalar dAdth = (torus_Density(r_s,th+eps,spin, E0,Emax, temp, Lz)-
-              //             torus_Density(r_s,th-eps,spin, E0,Emax, temp, Lz))/(2.0 * eps);
-              Scalar dAdth = (A_thplus - A_thminus)/(2.0 * eps);
-                                      
-              B[0][idx] = -prefactor * dAdth;
-              B[1][idx] = prefactor * dAdr;
-              // B[2][idx] = ksalpha(r_s, th_s, spin)/Delta(r_s,spin) * prefactor * dAdth;
-              B[2][idx] = 0.0;
-            }
-            else{
-              B[0][idx] = 0.0;
-              B[1][idx] = 0.0;
-              B[2][idx] = 0.0;
-            }
-            
-            D[0][idx] = 0.0;
-            D[1][idx] = 0.0;
-            D[2][idx] = 0.0;
-          });
-      },
-      *B, *D, grid.a);
-  exec_policy_dynamic<Conf>::sync();
+  if (init_sane_torus_field(*B, grid, {spin, r_lower, r_max, E0, Emax, Lz, temp}, Bp)) {
+    solver->assemble_total_fields();
+  } else {
+    //magnetic field loop
+    exec_policy_dynamic<Conf>::launch(
+        [Bp, E0, Emax, Lz, temp, spin, max_density] LAMBDA(auto B, auto D, auto a) {
+          auto &grid = exec_policy_dynamic<Conf>::grid();
+          auto ext = grid.extent();
+          exec_policy_dynamic<Conf>::loop(
+              Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
+                auto pos = get_pos(idx, ext);
+                auto r = grid_ks_t<Conf>::radius(
+                    grid.template coord<0>(pos[0], false));
+                auto r_s =
+                    grid_ks_t<Conf>::radius(grid.template coord<0>(pos[0], true));
+                auto th =
+                    grid_ks_t<Conf>::theta(grid.template coord<1>(pos[1], false));
+                auto th_s =
+                    grid_ks_t<Conf>::theta(grid.template coord<1>(pos[1], true));
+                if (math::abs(th_s) < TINY){th_s = (th_s < 0.0f ? -1.0f : 1.0f) * 0.01 * grid.delta[1];}
+                Scalar prefactor =  Bp / max_density / math::sqrt( ksDetGamma(r_s,th_s,spin) );
+                Scalar eps = 1e-4;//come up with a better standard for this.
+                Scalar rho = torus_Density(r_s, th_s, spin, E0, Emax, temp, Lz);
+                // if(rho/max_density > 0.4){//cut off to avoid magnetization blow up
+                if (rho/max_density > 0.001) {
+                  Scalar A_rplus = A_smooth(torus_Density(r+eps,th_s,spin, E0, Emax, temp, Lz) / max_density, 0.1, 30.0);
+                  Scalar A_rminus = A_smooth(torus_Density(r-eps,th_s,spin, E0, Emax, temp, Lz) / max_density, 0.1, 30.0);
+                  // Scalar dAdr = (torus_Density(r+eps,th_s,spin, E0,Emax, temp, Lz)-
+                  //             torus_Density(r-eps,th_s,spin, E0,Emax, temp, Lz))/(2.0 * eps);
+                  Scalar dAdr = (A_rplus - A_rminus)/(2.0 * eps);
+                  Scalar A_thplus = A_smooth(torus_Density(r_s,th+eps,spin, E0, Emax, temp, Lz) / max_density, 0.1, 30.0);
+                  Scalar A_thminus = A_smooth(torus_Density(r_s,th-eps,spin, E0, Emax, temp, Lz) / max_density, 0.1, 30.0);
+                  // Scalar dAdth = (torus_Density(r_s,th+eps,spin, E0,Emax, temp, Lz)-
+                  //             torus_Density(r_s,th-eps,spin, E0,Emax, temp, Lz))/(2.0 * eps);
+                  Scalar dAdth = (A_thplus - A_thminus)/(2.0 * eps);
+
+                  B[0][idx] = -prefactor * dAdth;
+                  B[1][idx] = prefactor * dAdr;
+                  // B[2][idx] = ksalpha(r_s, th_s, spin)/Delta(r_s,spin) * prefactor * dAdth;
+                  B[2][idx] = 0.0;
+                }
+                else{
+                  B[0][idx] = 0.0;
+                  B[1][idx] = 0.0;
+                  B[2][idx] = 0.0;
+                }
+
+                D[0][idx] = 0.0;
+                D[1][idx] = 0.0;
+                D[2][idx] = 0.0;
+              });
+          },
+          *B, *D, grid.a);
+      exec_policy_dynamic<Conf>::sync();
+  }
 
   ptc_injector_dynamic<Conf> ptc_inj(grid);
   ptc_inj.inject_pairs(

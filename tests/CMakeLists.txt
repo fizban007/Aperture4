@@ -252,6 +252,14 @@ if(MPIEXEC_EXECUTABLE)
 endif()
 
 if(TARGET gr_2d_kerr_schild)
+  add_aperture_executable(gr2d_stage1 gr2d_stage1.cpp)
+  target_link_libraries(gr2d_stage1 gr_2d_kerr_schild)
+  aperture_add_test(gr2d_stage1_modes TARGET gr2d_stage1 LABEL unit TIMEOUT 120
+    COMMAND $<TARGET_FILE:gr2d_stage1> modes)
+  if(NOT (use_cuda OR use_hip))
+    aperture_add_test(gr2d_stage1_cold TARGET gr2d_stage1 LABEL unit TIMEOUT 120
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/check_gr2d_stage1.py" $<TARGET_FILE:gr2d_stage1>)
+  endif()
   add_aperture_executable(test_gr2d_subcycle test_gr2d_subcycle.cpp)
   target_link_libraries(test_gr2d_subcycle gr_2d_kerr_schild Catch2::Catch2WithMain)
   aperture_add_test(gr2d_subcycle TARGET test_gr2d_subcycle LABEL unit TIMEOUT 120)

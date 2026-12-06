@@ -18,6 +18,7 @@
 #pragma once
 
 #include "systems/helpers/particle_params.hpp"
+#include "systems/helpers/ks_subcycle.hpp"
 
 #include "data/rng_states.h"
 #include "framework/environment.h"
@@ -90,6 +91,31 @@ void
 ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::init() {
   sim_env().get_data_optional("photons", ph);
   sim_env().get_data_optional("Rho_ph", rho_ph);
+
+  if constexpr (Conf::dim == 2 &&
+                std::is_same_v<CoordPolicy<Conf>, coord_policy_gr_ks_sph<Conf>>) {
+    bool coarse = false;
+    sim_env().params().get_value("ks_subcycle_orbits", coarse);
+    if (coarse) {
+      if (!sim_env().params().get_as<bool>("ks_subcycle", false))
+        throw std::invalid_argument("ks_subcycle_orbits requires ks_subcycle");
+      if (ph != nullptr || !std::is_same_v<PhysicsPolicy<Conf>, ptc_physics_policy_empty<Conf>>)
+        throw std::invalid_argument("coarse KS orbits require radiation off and empty particle physics");
+#ifdef PARA_PERP
+      throw std::invalid_argument("coarse KS orbits do not support PARA_PERP work diagnostics");
+#endif
+      auto schedule = ks_subcycle_grid(m_grid);
+      m_orbit_face = schedule.face;
+      m_orbit_ratio = schedule.ratio;
+      // Bound the whole proposed orbit before its endpoint field gather.
+      // Exterior KS causal speeds satisfy |dr/dt| < 2 and |dtheta/dt| < 1/r.
+      const double h = sim_env().params().get_as<double>("dt", 0.01);
+      if (m_orbit_ratio > 1 && (schedule.radius < 2 ||
+          2*h*m_orbit_ratio >= schedule.radius * std::min(m_grid.delta[0], m_grid.delta[1])))
+        throw std::invalid_argument("coarse KS particle step exceeds the one-cell orbit limit");
+      m_endpoints.set_memtype(ExecPolicy<Conf>::tmp_mem_type());
+    }
+  }
 
   m_coord_policy->init();
   m_phys_policy->init();
@@ -279,6 +305,32 @@ template <typename Conf, template <class> class ExecPolicy,
 void
 ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
     value_t dt, uint32_t step, size_t begin, size_t end) {
+  if constexpr (Conf::dim == 2 &&
+                std::is_same_v<CoordPolicy<Conf>, coord_policy_gr_ks_sph<Conf>>) {
+    if (m_orbit_ratio > 1) {
+      if (begin != 0 || end != ptc->number())
+        throw std::invalid_argument("coarse KS orbits require a whole-pool update");
+      if (step % m_orbit_ratio == 0) {
+        // A sort permutes slot numbers. Use fine orbits throughout any macro
+        // interval that has a sort before its final deposit.
+        auto until_sort = m_sort_interval ? (m_sort_interval - step % m_sort_interval) %
+                                               m_sort_interval : unsigned(m_orbit_ratio);
+        m_endpoint_slots = until_sort < unsigned(m_orbit_ratio - 1) ? 0 : end;
+        if (m_endpoint_slots > m_endpoints.size())
+          m_endpoints.resize(std::min(ptc->size(), m_endpoint_slots + m_endpoint_slots/8));
+      }
+      if (m_endpoint_slots)
+        return push_particles_impl<true>(dt, step, begin, end);
+    }
+  }
+  push_particles_impl<false>(dt, step, begin, end);
+}
+
+template <typename Conf, template <class> class ExecPolicy,
+          template <class> class CoordPolicy, template <class> class PhysicsPolicy>
+template <bool CoarseOrbits>
+void ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles_impl(
+    value_t dt, uint32_t step, size_t begin, size_t end) {
   J->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   rho_total->init_dev(typename ExecPolicy<Conf>::exec_tag{});
   for (int i = 0; i < Rho.size(); i++) {
@@ -298,10 +350,15 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
                      (!m_comm || m_comm->domain_info().is_boundary[0]);
   bool deposit_rho = (step % rho_interval == 0);
 
+  const int ratio = m_orbit_ratio, phase = CoarseOrbits ? step % ratio : 0;
+  const int split = m_orbit_face;
+  const size_t slots = m_endpoint_slots;
+  auto paths = m_endpoints.data();
+
   // timer::stamp("ptc");
   // Main particle update loop
   ExecPolicy<Conf>::launch(
-      [begin, end, dt, rho_interval, deposit_rho, inner_excision, charges, masses, coord_policy,
+      [begin, end, dt, phase, ratio, split, slots, paths, deposit_rho, inner_excision, charges, masses, coord_policy,
        phys_policy] LAMBDA(auto ptc, auto E, auto B, auto J, auto Rho,
                            auto rho_total, auto states) {
         auto &grid = ExecPolicy<Conf>::grid();
@@ -312,6 +369,8 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
         ExecPolicy<Conf>::loop(begin, end, [&] LAMBDA(auto n) {
           ptc_context<Conf::dim, int32_t, uint32_t, value_t> context;
           context.cell = ptc.cell[n];
+          if constexpr (CoarseOrbits)
+            if (n < slots && phase == 0) paths[n].cell = empty_cell;
           if (context.cell == empty_cell) return;
 
           typename Conf::idx_t idx = Conf::idx(context.cell, ext);
@@ -329,27 +388,59 @@ ptc_updater<Conf, ExecPolicy, CoordPolicy, PhysicsPolicy>::push_particles(
           context.aux1 = ptc.aux1[n];  // Auxiliary variable, can be used for
                                        // different quantities
 
-          // context.E[0] = interp(E[0], context.x, idx, stagger_t(0b110));
-          // context.E[1] = interp(E[1], context.x, idx, stagger_t(0b101));
-          // context.E[2] = interp(E[2], context.x, idx, stagger_t(0b011));
-          // context.B[0] = interp(B[0], context.x, idx, stagger_t(0b001));
-          // context.B[1] = interp(B[1], context.x, idx, stagger_t(0b010));
-          // context.B[2] = interp(B[2], context.x, idx, stagger_t(0b100));
-          context.E[0] = interp(context.x, E[0], idx, ext, stagger_t(0b110));
-          context.E[1] = interp(context.x, E[1], idx, ext, stagger_t(0b101));
-          context.E[2] = interp(context.x, E[2], idx, ext, stagger_t(0b011));
-          context.B[0] = interp(context.x, B[0], idx, ext, stagger_t(0b001));
-          context.B[1] = interp(context.x, B[1], idx, ext, stagger_t(0b010));
-          context.B[2] = interp(context.x, B[2], idx, ext, stagger_t(0b100));
-
-          // printf("x1: %f, x2: %f, p1: %f, p2: %f, q_over_m: %f, dt:
-          // %f\n",
-          //        context.x[0], context.x[1], context.p[0], context.p[1],
-          //        charges[context.sp] / masses[context.sp], dt);
-
           auto pos = get_pos(idx, ext);
-          coord_policy.update_ptc(grid, ext, context, pos, dt);
-
+          auto advance = [&] LAMBDA(value_t interval) {
+            context.E[0] = interp(context.x, E[0], idx, ext, stagger_t(0b110));
+            context.E[1] = interp(context.x, E[1], idx, ext, stagger_t(0b101));
+            context.E[2] = interp(context.x, E[2], idx, ext, stagger_t(0b011));
+            context.B[0] = interp(context.x, B[0], idx, ext, stagger_t(0b001));
+            context.B[1] = interp(context.x, B[1], idx, ext, stagger_t(0b010));
+            context.B[2] = interp(context.x, B[2], idx, ext, stagger_t(0b100));
+            coord_policy.update_ptc(grid, ext, context, pos, interval);
+          };
+          if constexpr (CoarseOrbits) {
+            // The three-cell fine collar protects the split, both axes and
+            // rank boundaries. Newly appended particles always move on h.
+            if (n < slots && phase == 0) {
+              if (pos[0] >= split + 3 && pos[0] >= int(grid.guard[0]) + 3 &&
+                  pos[0] < int(grid.guard[0] + grid.N[0]) - 3 &&
+                  pos[1] >= int(grid.guard[1]) + 3 &&
+                  pos[1] < int(grid.guard[1] + grid.N[1]) - 3) {
+                const auto p0 = context.p;
+                advance(ratio * dt);
+                paths[n] = {uint32_t(Conf::idx(pos, ext).linear), context.new_x, context.p};
+                context.p = p0;
+                pos = get_pos(idx, ext);
+              }
+            }
+            if (n < slots && paths[n].cell != empty_cell) {
+              auto goal = get_pos(Conf::idx(paths[n].cell, ext), ext);
+              int ticks = ratio - phase;
+              const auto& path = paths[n];
+              for (int k = 0; k < 2; ++k) {
+                int dc = goal[k] - pos[k];
+                if (ticks == 1) {
+                  context.new_x[k] = path.x[k];
+                  context.dc[k] = dc;
+                } else {
+                  value_t x = context.x[k] + (dc + (path.x[k] - context.x[k])) / ticks;
+                  context.dc[k] = int(std::floor(x));
+                  context.new_x[k] = x - context.dc[k];
+                }
+                pos[k] += context.dc[k];
+              }
+              context.new_x[2] = ticks == 1 ? path.x[2] :
+                  context.x[2] + (path.x[2] - context.x[2])/ticks;
+              for (int k = 0; k < 3; ++k)
+                context.p[k] = ticks == 1 ? path.p[k] :
+                    context.p[k] + (path.p[k] - context.p[k])/ticks;
+              context.gamma = coord_policy.orbit_energy(grid, context, pos);
+            } else {
+              advance(dt);
+            }
+          } else {
+            advance(dt);
+          }
           phys_policy(grid, context, pos, dt);
 
 #ifdef PARA_PERP

@@ -66,6 +66,18 @@ class ptc_updater : public system_t {
       bool include_charge);
   void push_particles(value_t dt, uint32_t step, size_t begin, size_t end);
 
+  template <bool CoarseOrbits>
+  void push_particles_impl(value_t dt, uint32_t step, size_t begin, size_t end);
+  // Only resident particles in the coarse interior own an endpoint. Sorting
+  // and MPI append/ownership changes are handled at macro boundaries.
+  struct orbit_endpoint {
+    uint32_t cell;
+    vec_t<value_t, 3> x, p;
+  };
+  buffer<orbit_endpoint> m_endpoints;
+  size_t m_endpoint_slots = 0;
+  int m_orbit_ratio = 1, m_orbit_face = 0;
+
   // Policy objects
   std::unique_ptr<CoordPolicy<Conf>> m_coord_policy;
   std::unique_ptr<PhysicsPolicy<Conf>> m_phys_policy;

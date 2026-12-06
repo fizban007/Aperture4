@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include "data/fields.h"
 #include "framework/environment.h"
 #include "framework/system.h"
@@ -71,6 +73,17 @@ class field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>
 
   // void horizon_boundary(vector_field<Conf>& D, vector_field<Conf>& B);
  private:
+  void iterate_subcycled(double dt);
+  bool m_subcycle = false;
+  int m_ratio = 2, m_split = 0;
+  int m_phase = 0, m_coarse_history = 0;
+  int m_aux_begin = 0;
+  struct edge_history {
+    value_t e[3], h[3], older_e[3], older_h[3];
+  };
+  buffer<edge_history> m_edge_history;
+  int m_aux_end = std::numeric_limits<int>::max();
+
   float m_a = 0.99;  // BH spin parameter a
   float m_damping_coef = 0.001;
   int m_damping_length = 20;

@@ -25,6 +25,7 @@
 #include "field_solver_gr_ks_mod.h"
 #include "framework/config.h"
 #include "framework/environment.h"
+#include "systems/helpers/ks_subcycle.hpp"
 #include "systems/helpers/finite_diff_helper.hpp"
 #include "systems/physics/metric_kerr_schild.hpp"
 #include "utils/kernel_helper.hpp"
@@ -162,6 +163,25 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::init() {
   if constexpr (Conf::dim == 2)
     sim_env().params().get_value("ks_inner_excision", m_inner_excision);
 
+  sim_env().params().get_value("ks_subcycle", m_subcycle);
+  if (m_subcycle) {
+    if (Conf::dim != 2)
+      throw std::invalid_argument("ks_subcycle requires a 2D KS grid");
+    // The exporter restores fields after the first system update. A restart
+    // would also need the two preceding edge samples and the held coarse rate.
+    if (sim_env().is_restart())
+      throw std::invalid_argument("the KS subcycling prototype requires a fresh start");
+    const auto schedule = ks_subcycle_grid(this->m_grid);
+    m_split = schedule.face;
+    m_ratio = schedule.ratio;
+    this->m_alpha = 1.0 - this->m_beta;
+    m_edge_history.set_memtype(ExecPolicy<Conf>::tmp_mem_type());
+    const int first = std::clamp(m_split, 0, int(this->m_grid.dims[0]));
+    m_edge_history.resize(size_t(this->m_grid.dims[0] - first) * this->m_grid.dims[1]);
+    Logger::print_info("KS subcycling {}:1 at r={}, inner Picard / outer explicit",
+                       m_ratio, schedule.radius);
+  }
+
   auto type = ExecPolicy<Conf>::data_mem_type();
   if constexpr (Conf::dim == 2) {
     m_radius.set_memtype(ExecPolicy<Conf>::tmp_mem_type());
@@ -241,14 +261,16 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_E(
   using value_t = typename Conf::value_t;
 
   if constexpr (Conf::dim == 2) {  // 2D implementation
+    const int begin = m_aux_begin, end = m_aux_end;
     ExecPolicy<Conf>::launch(
-        [a] LAMBDA(auto B, auto D, auto auxE, auto radius, auto polar) {
+        [a, begin, end] LAMBDA(auto B, auto D, auto auxE, auto radius, auto polar) {
           auto& grid = ExecPolicy<Conf>::grid();
           auto ext = grid.extent();
 
           ExecPolicy<Conf>::loop(
               Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
                 auto pos = get_pos(idx, ext);
+                if (pos[0] < begin || pos[0] >= end) return;
                 if (pos[0] > 0 && pos[0] < grid.dims[0] - 1) {
                   const auto& angles = polar[pos[1]];
                   value_t sth = angles.sin_stagger, cth = angles.cos_stagger;
@@ -451,14 +473,16 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_aux_H(
   auto a = m_a;
 
   if constexpr (Conf::dim == 2) {  // 2D implementation
+    const int begin = m_aux_begin, end = m_aux_end;
     ExecPolicy<Conf>::launch(
-        [a] LAMBDA(auto B, auto D, auto auxH, auto radius, auto polar) {
+        [a, begin, end] LAMBDA(auto B, auto D, auto auxH, auto radius, auto polar) {
           auto& grid = ExecPolicy<Conf>::grid();
           auto ext = grid.extent();
 
           ExecPolicy<Conf>::loop(
               Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
                 auto pos = get_pos(idx, ext);
+                if (pos[0] < begin || pos[0] >= end) return;
                 if (pos[0] > 0 && pos[0] < grid.dims[0] - 1) {
                   const auto& angles = polar[pos[1]];
                   value_t sth = angles.sin_center, cth = angles.cos_center;
@@ -887,6 +911,57 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::assemble_total_field
     });
   }, *this->Etotal, *this->Btotal, *this->E0, *this->B0, *this->E, *this->B);
   ExecPolicy<Conf>::sync_stream();  // Complete the timed field update.
+}
+
+// Integrate the line EMFs before taking either discrete curl. One stored
+// macro-average belongs to each coarse edge, including its fine-side incidence.
+// Applying h times this rate at every fine tick distributes the coarse flux
+// register in time. Ampere subtracts the fresh Esirkepov J on *every* tick:
+// its macro contribution is exactly the sum of the fine face transfers.
+template <typename Conf, template <class> class ExecPolicy>
+void
+field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_subcycled(double dt) {
+  if (m_phase == 0 && m_split < int(this->m_grid.dims[0])) {
+    const int first = std::max(0, m_split);
+    m_aux_begin = first;
+    compute_aux_E(*this->B, *this->E);
+    compute_aux_H(*this->B, *this->E);
+    const int history = m_coarse_history;
+    ExecPolicy<Conf>::launch(
+        [first, history] LAMBDA(auto e, auto h, auto past) {
+          const auto& grid = ExecPolicy<Conf>::grid();
+          const int width = grid.dims[0] - first;
+          const auto ext = grid.extent();
+          ExecPolicy<Conf>::loop(size_t(0), size_t(width) * grid.dims[1], [&] LAMBDA(auto n) {
+            const auto idx = Conf::idx(index_t<Conf::dim>(first + n % width, n / width), ext);
+            auto& old = past[n];
+            for (int c = 0; c < 3; ++c) {
+              auto average = [history] LAMBDA(value_t& rate, value_t& prev, value_t& prev2) {
+                const value_t now = rate;
+                // Adams-Bashforth interval average in difference form. A
+                // constant EMF passes unchanged at all three startup orders.
+                if (history == 2)
+                  rate += (value_t(11)*(now-prev) - value_t(5)*(prev-prev2))/value_t(12);
+                else if (history == 1)
+                  rate += value_t(0.5)*(now-prev);
+                prev2 = history ? prev : now;
+                prev = now;
+              };
+              average(e[c][idx], old.e[c], old.older_e[c]);
+              average(h[c][idx], old.h[c], old.older_h[c]);
+            }
+          });
+        }, *m_auxE, *m_auxH, m_edge_history);
+    m_coarse_history = std::min(2, m_coarse_history + 1);
+  }
+  // All predictor stages use the same exterior edge register; the inner
+  // edges use the ordinary semi-implicit theta-method iterations. MPI guard
+  // exchanges therefore retain their normal stage ordering across the split.
+  m_aux_begin = 0;
+  m_aux_end = m_split;
+  iterate_predictor(dt);
+  m_aux_end = std::numeric_limits<int>::max();
+  m_phase = (m_phase + 1) % m_ratio;
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -1409,7 +1484,10 @@ field_solver_mod<Conf, ExecPolicy,
                                                                double alpha,
                                                                double beta,
                                                                double time) {
-  iterate_predictor(dt);
+  if (m_subcycle)
+    iterate_subcycled(dt);
+  else
+    iterate_predictor(dt);
 
   // apply damping boundary condition at outer boundary
 

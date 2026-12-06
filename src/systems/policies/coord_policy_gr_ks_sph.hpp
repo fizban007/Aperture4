@@ -153,6 +153,14 @@ class coord_policy_gr_ks_sph {
     }
   }
 
+  template <typename PtcContext>
+  HD_INLINE value_t orbit_energy(const Grid<Conf::dim, value_t>& grid,
+                                 const PtcContext& ctx, const index_t<Conf::dim>& pos) const {
+    const auto r = x1(grid.coord(0, pos[0], ctx.new_x[0]));
+    const auto th = x2(grid.coord(1, pos[1], ctx.new_x[1]));
+    return ks_metric_2d<value_t>(m_a, r, th).u0(ctx.p, false);
+  }
+
   // Abstracted moving routine that is shared by both ptc and ph
   template <typename PtcContext>
   HD_INLINE void move_ptc(const Grid<Conf::dim, value_t> &grid,

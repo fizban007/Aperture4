@@ -694,6 +694,10 @@ run(const std::string& layout, const std::string& problem, int nr, int nt,
   // partition().
   if (params.has("radial_cuts"))
     params.add("radial_cuts", std::vector<int64_t>{});
+  // The remaining slabs have radial predictor halos on their left.
+  // Only rank zero owns the physical excision surface and its normal current.
+  params.add("ks_inner_excision",
+             g.rank == 0 && params.get_as<bool>("ks_inner_excision", false));
   grid_ks_t<Conf> grid;
   params.add("dt", g.h * g.ratio);
   grid.offset[0] = g.start;
@@ -880,12 +884,11 @@ run_configured_ks_octaves() {
           "Independent KS clocks require ranks=[world_size,1] and guard=[2,2]");
     if (p.get_as<int64_t>("damping_length", 0) ||
         p.get_as<int64_t>("damping_length_horizon", 0) ||
-        p.get_as<bool>("ks_inner_excision", false) ||
         !p.get_as<bool>("use_implicit", true) ||
         std::abs(p.get_as<double>("implicit_beta", .53) - .53) > 1e-10)
       throw std::invalid_argument(
           "Patch study uses beta=.53 Picard and open radial boundaries without "
-          "a sponge or excision");
+          "a sponge");
     if (p.get_as<bool>("use_radiation", true) ||
         p.get_as<bool>("use_bh_injector", false) ||
         p.get_as<bool>("ks_subcycle", false) ||

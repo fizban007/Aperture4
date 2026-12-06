@@ -150,6 +150,7 @@ class Mover : public Base {
       const auto count = ptc->number();
       auto in = cache.data();
       auto policy = *m_coord_policy;
+      const bool physical_wall = policy.inner_excision();
       auto charges = m_charges, masses = m_masses;
       Exec::launch(
           [=] LAMBDA(auto pt, auto d, auto b, auto j, auto rho, auto total) {
@@ -186,13 +187,17 @@ class Mover : public Base {
 #else
           constexpr bool skip_zero=false;
 #endif
-              deposit_t<2, Conf::spline_t, skip_zero>{}(c, j, rho, total, idx,
-                                                        ext, dt, charge);
+              const bool absorbed = physical_wall && pos[0] < int(g.guard[0]);
+              auto last = Conf::idx(pos, ext);
+              deposit_t<2, Conf::spline_t, skip_zero> deposit;
+              deposit(c, j, rho, total, idx, ext, dt, charge && !absorbed);
+              if (absorbed)
+                deposit.drain_inner_endpoint(c, j, last, int(g.guard[0]) - pos[0], dt);
               write_momentum(pt, n, c);
               pt.x1[n] = c.new_x[0];
               pt.x2[n] = c.new_x[1];
               pt.x3[n] = c.new_x[2];
-              pt.cell[n] = Conf::idx(pos, ext).linear;
+              pt.cell[n] = absorbed ? empty_cell : last.linear;
             });
           },
           *ptc, *E, *B, *J, Rho, *rho_total);

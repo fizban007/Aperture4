@@ -379,7 +379,7 @@ H5File::read_subset(multi_array<T, Dim>& array, const std::string& name,
 }
 
 template <typename T>
-void
+bool
 H5File::read_subset(T* array, size_t array_size, const std::string& name,
                     size_t idx_src, size_t len, size_t idx_dst) {
   hsize_t dims[1] = {0};
@@ -396,7 +396,7 @@ H5File::read_subset(T* array, size_t array_size, const std::string& name,
   if (dims[0] == 0) {
     H5Sclose(dataspace);
     H5Dclose(dataset);
-    return;
+    return len == 0;
   }
 
   auto memspace = H5Screate_simple(1, array_dims, NULL);
@@ -425,6 +425,7 @@ H5File::read_subset(T* array, size_t array_size, const std::string& name,
   if (status < 0) {
     Logger::print_err("H5Dread error in subset read! Status is {}", status);
   }
+  return status >= 0;
 }
 
 }  // namespace Aperture

@@ -5,6 +5,7 @@
 #include "framework/environment.h"
 #include "systems/data_exporter.h"
 #include "systems/policies/exec_policy_dynamic.hpp"
+#include "systems/radial_rebalance.h"
 #include <algorithm>
 #include <cstring>
 #include <numeric>
@@ -13,6 +14,50 @@
 using namespace Aperture;
 using Conf = Config<2>;
 using Exec = exec_policy_dynamic<Conf>;
+
+// Enumerate every legal three-slab partition of small two-band meshes. Include
+// empty/skewed bands, non-integral costs, ties, and different sponge widths.
+static bool
+check_minimax() {
+  const detail::radial_layout mesh{{}, 24, 16, 2, 2, 2};
+  for (int sample = 0; sample < 64; ++sample) {
+    std::vector<uint64_t> hist(mesh.nr * mesh.polar_ranks);
+    uint32_t seed = 1 + sample;
+    for (auto& n : hist) {
+      seed = seed * 1664525u + 1013904223u;
+      n = sample == 0 ? 0 : seed >> (24 + sample % 6);
+    }
+    const double wc = sample % 3 == 0 ? 0.0 : 0.125;
+    const double wp = sample % 3 == 1 ? 0.0 : 0.3125;
+    const int inner = 2 + sample % 5, outer = 2 + sample % 4;
+    auto cuts =
+        detail::minimax_radial_cuts(mesh, 3, hist, 2, inner, outer, wc, wp);
+    auto peak = [&](int a, int b) {
+      int ends[] = {0, a, b, mesh.nr};
+      double max_work = 0;
+      for (int t = 0; t < 2; ++t) {
+        const auto p = hist.begin() + t * mesh.nr;
+        for (int i = 0; i < 3; ++i) {
+          int l = ends[i], r = ends[i + 1];
+          auto count = std::accumulate(p + l, p + r, uint64_t{0});
+          max_work = std::max(max_work, wc * 8 * (r - l) + wp * count);
+        }
+      }
+      return max_work;
+    };
+    double best = std::numeric_limits<double>::infinity();
+    for (int a = 2; a < mesh.nr; a += 2)
+      for (int b = a + 2; b < mesh.nr; b += 2)
+        if (a >= inner && mesh.nr - b >= outer)
+          best = std::min(best, peak(a, b));
+    if (cuts.size() != 4 || cuts.front() != 0 || cuts.back() != mesh.nr ||
+        cuts[1] % 2 || cuts[2] % 2 || cuts[1] < inner ||
+        cuts[2] - cuts[1] < 2 || mesh.nr - cuts[2] < outer ||
+        peak(cuts[1], cuts[2]) != best)
+      return false;
+  }
+  return true;
+}
 
 int
 main(int argc, char** argv) {
@@ -31,9 +76,16 @@ main(int argc, char** argv) {
   auto io = env.register_system<data_exporter<Conf, exec_policy_dynamic>>(
       grid, &comm);
   env.init();
-  bool valid = true;
+  std::vector<int> expected;
+  if (env.params().has("expected_fixture_cuts")) {
+    auto cuts =
+        env.params().get_as<std::vector<int64_t>>("expected_fixture_cuts");
+    expected.assign(cuts.begin(), cuts.end());
+  }
+  bool valid = grid.radial_cuts() == expected;
   const auto input = env.params().get_as<std::string>("input_fixture", "");
   const auto output = env.params().get_as<std::string>("output_fixture", "");
+  if (input.empty() && comm.rank() == 0) valid &= check_minimax();
   auto global = [&](int i, int j) {
     return (grid.offset[0] + i + 128) % 128 +
            128 * ((grid.offset[1] + j + 32) % 32);
@@ -57,6 +109,7 @@ main(int argc, char** argv) {
     uint32_t step = 0;
     double time = 0;
     io->load_snapshot(input, step, time);
+    env.finish_restart();
     valid &= step == 71 && time == 0.125;
     rng->copy_to_host();
     valid &= std::memcmp(rng->states().host_ptr(), words.data(),
@@ -74,14 +127,18 @@ main(int argc, char** argv) {
     for (int j = 0; j < int(grid.N[1]); ++j)
       for (int i = 0; i < int(grid.N[0]); ++i) {
         int key = global(i, j);
-        if ((key + salt) % 3 || (salt == 2 && key % 128 < 100)) continue;
+        if ((key + salt) % 3 ||
+            (salt == 2 && (key % 128 < 100 || key / 128 >= 16)))
+          continue;
         keys.push_back(key);
         cells.push_back(local_cell(i, j));
       }
-    if (input.empty()) {
+    bool holes =
+        input.empty() || env.params().get_as<bool>("expect_holes", false);
+    if (holes) {
       keys.push_back(0);
       cells.push_back(empty_cell);
-      pool.set_num(cells.size());
+      if (input.empty()) pool.set_num(cells.size());
     }
     valid &= cells.size() == pool.number();
     std::vector<uint32_t> actual_cells(pool.number());
@@ -105,6 +162,14 @@ main(int argc, char** argv) {
                                           actual_cells.size());
             column.copy_prefix_to_host(values.data(), values.size());
             for (size_t i = 0; i < values.size(); ++i) {
+              if (actual_cells[i] == empty_cell && holes) {
+                valid &= i + 1 == cells.size();
+                if (std::string(name) != "cell")
+                  valid &= values[i] ==
+                           T(8192 * (salt + col)) +
+                               (std::is_same_v<T, uint64_t> ? (1ull << 48) : 0);
+                continue;
+              }
               if (actual_cells[i] >= grid.size()) {
                 valid = false;
                 continue;

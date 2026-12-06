@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/typedefs_and_constants.h"
+#include "systems/radial_rebalance.h"
 #include "utils/hdf_wrapper.h"
 #include "utils/mpi_helper.h"
 #include <algorithm>
@@ -10,24 +11,6 @@
 #include <vector>
 
 namespace Aperture::detail {
-
-// Cartesian ranks are numbered (radial * polar_ranks + polar) with
-// reorder=false.
-struct radial_layout {
-  std::vector<int> cuts;
-  int nr, nth, gr, gt, polar_ranks;
-
-  std::vector<int> metadata() const {
-    return {nr, nth, gr, gt, int(cuts.size()) - 1, polar_ranks};
-  }
-  void set_uniform(int radial_ranks) {
-    if (radial_ranks <= 0 || nr % radial_ranks)
-      throw std::runtime_error(
-          "Legacy radial partition does not divide the mesh");
-    cuts.resize(radial_ranks + 1);
-    for (int i = 0; i <= radial_ranks; ++i) cuts[i] = i * (nr / radial_ranks);
-  }
-};
 
 inline void
 require_on_all(bool valid, const char* message) {

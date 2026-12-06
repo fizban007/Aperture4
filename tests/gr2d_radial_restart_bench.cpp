@@ -19,7 +19,10 @@ main(int argc, char** argv) {
   using Exec = exec_policy_dynamic<Conf>;
   auto& env = sim_environment::instance(&argc, &argv, true);
   domain_comm<Conf, exec_policy_dynamic> comm;
+  comm.barrier();
+  const double before_grid = MPI_Wtime();
   grid_ks_t<Conf> grid(comm);
+  const double grid_seconds = MPI_Wtime() - before_grid;
   env.register_system<
       ptc_updater<Conf, exec_policy_dynamic, coord_policy_gr_ks_sph>>(grid,
                                                                       &comm);
@@ -39,7 +42,17 @@ main(int argc, char** argv) {
   double time = 0;
   if (!env.is_restart())
     throw std::invalid_argument("A read-only restart file is required");
+  comm.barrier();
+  const double before_load = MPI_Wtime();
   io->load_snapshot(env.restart_file(), step, time);
+  Exec::sync();
+  const double ready = MPI_Wtime();
+  double setup_ms[] = {1000 * grid_seconds, 1000 * (ready - before_load),
+                       1000 * (ready - before_grid)};
+  MPI_Allreduce(MPI_IN_PLACE, setup_ms, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+  if (!comm.rank())
+    std::printf("RESTART grid_ms=%.3f load_ms=%.3f ready_ms=%.3f\n",
+                setup_ms[0], setup_ms[1], setup_ms[2]);
   env.finish_restart();
   env.set_step(step + 1);
   env.set_time(time + env.params().get_as<double>("dt", 0.01));

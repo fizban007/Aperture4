@@ -4,6 +4,12 @@ Cuts are zero-based global physical radial columns, including both endpoints.
 Both polar halves use the same array. The objective is the largest rank cost
 (cell count + particle-cost * live markers). Omit radial_cuts for the legacy
 uniform partition. For legacy snapshots --ranks must describe the writer.
+
+Alternatively, set auto_rebalance_radial_cuts = true to compute cuts from
+both charged particles and photons at restart. The default work model uses
+rebalance_cell_weight = 1.0 and rebalance_ptc_weight = 0.25. Each destination
+polar rank has its own census and shares the same radial cuts. Automatic cuts
+override radial_cuts only on restart, with the existing MPI rank count.
 """
 import argparse
 import json

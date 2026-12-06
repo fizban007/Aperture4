@@ -563,37 +563,7 @@ data_exporter<Conf, ExecPolicy>::load_snapshot(const std::string& filename,
                 m_grid.guard[1],
                 rt};
       if (reader.cuts.empty()) reader.set_uniform(rr);
-      writer = reader;
-      if (snapfile.exists("radial_cuts")) {
-        writer.cuts = snapfile.read_vector<int>("radial_cuts");
-        auto meta = snapfile.read_vector<int>("radial_layout");
-        if (meta.size() != 6) throw std::runtime_error("Invalid radial_layout");
-        writer.polar_ranks = meta[5];
-        if (meta != writer.metadata() || meta[4] <= 0 || meta[5] <= 0 ||
-            int64_t(meta[4]) * meta[5] != rr * rt || writer.nth % meta[5] ||
-            writer.cuts.front() != 0 || writer.cuts.back() != writer.nr ||
-            std::adjacent_find(writer.cuts.begin(), writer.cuts.end(),
-                               std::greater_equal<int>()) != writer.cuts.end())
-          throw std::runtime_error(
-              "Incompatible snapshot geometry or rank count");
-      } else {
-        // Old snapshots have no Cartesian shape. The old topology is the
-        // current topology unless explicitly supplied for a reshaped restart.
-        int old_dims[2] = {rr, rt};
-        if (sim_env().params().has("restart_ranks"))
-          sim_env().params().get_array("restart_ranks", old_dims);
-        if (old_dims[0] <= 0 || old_dims[1] <= 0 ||
-            int64_t(old_dims[0]) * old_dims[1] != rr * rt ||
-            reader.nth % old_dims[1])
-          throw std::runtime_error("Incompatible legacy restart_ranks");
-        writer.set_uniform(old_dims[0]);
-        writer.polar_ranks = old_dims[1];
-      }
-      for (const char* counts : {"ptc_num", "ph_num"})
-        if (snapfile.exists(counts) &&
-            snapfile.shape(counts) != std::vector<hsize_t>{hsize_t(rr * rt)})
-          throw std::runtime_error(
-              "Changing the RNG rank count on restart is unsupported");
+      writer = detail::snapshot_radial_layout(snapfile, reader, rr);
       // Legacy field slabs include both exterior guards. Verify the physical
       // mesh before decoding rank-local particle cells or entering field I/O.
       const std::vector<hsize_t> field_shape{

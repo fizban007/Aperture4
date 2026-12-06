@@ -94,7 +94,7 @@ class H5File {
                    const index_t<Dim>& idx_dst);
 
   template <typename T>
-  void read_subset(T* array, size_t array_size, const std::string& name,
+  bool read_subset(T* array, size_t array_size, const std::string& name,
                    size_t idx_src, size_t len, size_t idx_dst);
 
   void set_parallel(bool p) { m_is_parallel = p; }

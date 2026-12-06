@@ -16,6 +16,7 @@ set(Aperture_src
   "systems/data_exporter.cpp"
   "systems/domain_comm.cpp"
   "systems/grid.cpp"
+  "systems/radial_rebalance.cpp"
   "systems/grid_sph.cpp"
   "systems/grid_polar.cpp"
   "systems/grid_ks.cpp"

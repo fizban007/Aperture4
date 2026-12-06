@@ -78,7 +78,7 @@ H5File::open(const std::string& filename, H5OpenMode mode) {
     Logger::print_err("Failed to open HDF5 file {}", filename);
   }
 
-  if (mode == H5OpenMode::rw_parallel) {
+  if (plist_id != H5P_DEFAULT) {
     H5Pclose(plist_id);
   }
 }

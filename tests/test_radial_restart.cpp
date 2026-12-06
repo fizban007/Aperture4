@@ -56,7 +56,19 @@ check_minimax() {
         peak(cuts[1], cuts[2]) != best)
       return false;
   }
-  return true;
+  // Five temporal levels, one available rank per 4-column slab on the
+  // finest-equivalent mesh. Integer marker totals exceed UINT32_MAX.
+  detail::radial_layout mesh64{{}, 124, 8, 2, 2, 1};
+  const uint64_t per_cell = 100000000;
+  std::vector<uint64_t> large(mesh64.nr, per_cell);
+  const auto nested = detail::minimax_radial_cuts(mesh64, 5, large, 2, 2, 2, 1,
+                                                  .25, {4, 12, 28, 60}, 2);
+  if (nested != std::vector<int>{0, 4, 12, 28, 60, 124}) return false;
+  // With ten ranks the exact optimum divides each level in half. A
+  // rate-blind partition or a truncated population picks different widths.
+  return detail::minimax_radial_cuts(mesh64, 10, large, 2, 2, 2, 1, .25,
+                                     {4, 12, 28, 60}, 2) ==
+         std::vector<int>{0, 2, 4, 8, 12, 20, 28, 44, 60, 92, 124};
 }
 
 int

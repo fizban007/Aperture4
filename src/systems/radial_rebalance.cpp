@@ -62,7 +62,8 @@ snapshot_radial_layout(H5File& file, const radial_layout& reader,
 std::vector<int>
 minimax_radial_cuts(const radial_layout& mesh, int ranks,
                     const std::vector<uint64_t>& hist, int ds, int inner,
-                    int outer, double wc, double wp) {
+                    int outer, double wc, double wp,
+                    const std::vector<int>& faces, int min_width) {
   if (ds <= 0 || ranks <= 0 || mesh.nr <= 0 || mesh.nr % ds ||
       mesh.polar_ranks <= 0 || mesh.nth <= 0 || mesh.nth % mesh.polar_ranks ||
       hist.size() != size_t(mesh.nr) * mesh.polar_ranks || mesh.gr < 0 ||
@@ -75,7 +76,15 @@ minimax_radial_cuts(const radial_layout& mesh, int ranks,
   const int n = mesh.nr / ds;
   const int64_t max_width =
       int64_t(UINT32_MAX / (height + 2LL * mesh.gt)) - 2LL * mesh.gr;
-  std::vector<int> widths(ranks, std::max(1, mesh.gr));
+  if (faces.size() > 4 || !std::is_sorted(faces.begin(), faces.end()) ||
+      std::adjacent_find(faces.begin(), faces.end()) != faces.end())
+    throw std::invalid_argument(
+        "Need at most four strictly increasing clock interfaces");
+  for (int f : faces)
+    if (f <= 0 || f >= mesh.nr || f % ds)
+      throw std::invalid_argument(
+          "Clock interface off the aligned interior mesh");
+  std::vector<int> widths(ranks, std::max({1, mesh.gr, min_width}));
   widths.front() = std::max(widths.front(), inner);
   widths.back() = std::max(widths.back(), outer);
   for (auto& width : widths) width = 1 + (width - 1) / ds;
@@ -104,8 +113,15 @@ minimax_radial_cuts(const radial_layout& mesh, int ranks,
   auto feasible = [&](long double limit, std::vector<int>* cuts) {
     std::vector<int> earliest(n + 1), previous(n + 1, -1), next(n + 1);
     int l = 0;
+    int level = 0;
     for (int e = 1; e <= n; ++e) {
-      while (l < e && ((e - l) * ds > max_width || cost(l, e) > limit)) ++l;
+      if (level < int(faces.size()) && (e - 1) * ds == faces[level]) {
+        l = e - 1;  // No slab may straddle a clock interface.
+        ++level;
+      }
+      while (l < e && ((e - l) * ds > max_width ||
+                       cost(l, e) > std::ldexp(limit, level)))
+        ++l;
       earliest[e] = l;
     }
     previous[0] = 0;
@@ -216,7 +232,8 @@ census_pool(H5File& file, const char* counts, const char* cells,
 
 std::vector<int>
 rebalance_snapshot(const std::string& path, const radial_layout& reader,
-                   int ranks, bool radial_fast) {
+                   int ranks, bool radial_fast, const std::vector<int>& faces,
+                   int min_width, std::vector<uint64_t>* global_census) {
   int rank, world;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
   MPI_Comm_size(MPI_COMM_WORLD, &world);
@@ -254,8 +271,8 @@ rebalance_snapshot(const std::string& path, const radial_layout& reader,
                 MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, old_live.data(), world, MPI_UINT64_T, MPI_SUM,
                 MPI_COMM_WORLD);
-  auto cuts =
-      minimax_radial_cuts(reader, ranks, hist, ds, inner, outer, wc, wp);
+  auto cuts = minimax_radial_cuts(reader, ranks, hist, ds, inner, outer, wc, wp,
+                                  faces, min_width);
   double elapsed = MPI_Wtime() - start;
   MPI_Reduce(rank == 0 ? MPI_IN_PLACE : &elapsed, &elapsed, 1, MPI_DOUBLE,
              MPI_MAX, 0, MPI_COMM_WORLD);
@@ -283,6 +300,27 @@ rebalance_snapshot(const std::string& path, const radial_layout& reader,
         total, old_max, new_max, mean ? old_max / mean : 0,
         mean ? new_max / mean : 0, elapsed * 1000);
   }
+  if (!rank && !faces.empty()) {
+    double peak = 0, sum = 0;
+    for (int band = 0; band < reader.polar_ranks; ++band) {
+      auto row = hist.begin() + size_t(band) * reader.nr;
+      for (int r = 0; r < ranks; ++r) {
+        auto count =
+            std::accumulate(row + cuts[r], row + cuts[r + 1], uint64_t{0});
+        int level = std::upper_bound(faces.begin(), faces.end(), cuts[r]) -
+                    faces.begin();
+        double work = std::ldexp(
+            wc * (cuts[r + 1] - cuts[r]) * (reader.nth / reader.polar_ranks) +
+                wp * count,
+            -level);
+        peak = std::max(peak, work);
+        sum += work;
+      }
+    }
+    Logger::print_info("Rate-weighted work per fine tick peak={} mean={}", peak,
+                       sum / world);
+  }
+  if (global_census) *global_census = std::move(hist);
   return cuts;
 }
 }  // namespace Aperture::detail

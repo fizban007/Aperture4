@@ -3,7 +3,7 @@
 // A single-tile integrator experiment. None of these stepping choices affects
 // production systems. The stock arm runs the linked production
 // update_particles.
-#include "../problems/gr_2d_kerr_schild/src/torus_sane.h"
+#include "torus_sane.h"
 #include "data/particle_data.h"
 #include "systems/field_solver_gr_ks_mod.h"
 #include "systems/policies/exec_policy_dynamic.hpp"
@@ -246,7 +246,7 @@ torus() {
 size_t
 initialize_particles(const grid_ks_t<Conf>& grid, const torus_orbit& t,
                      bool cold, int first = 2, int last = INT_MAX,
-                     bool full_torus = false) {
+                     bool full_torus = false, double density_scale = 20.95) {
   auto& pt = data<particle_data_t>("particles");
   std::vector<T> x[3], p[3], e, w;
   std::vector<uint32_t> flags, cells;
@@ -269,7 +269,7 @@ initialize_particles(const grid_ks_t<Conf>& grid, const torus_orbit& t,
         // Equal species density 100/9 makes omega_p^2=n*(1/m_e+1/m_i)=100.
         // The torus loader instead divides its total-species scale by all 16
         // slots.
-        double density = cold ? 200. / 9. : 20.95 * bl.density(t) / ref;
+        double density = cold ? 200. / 9. : density_scale * bl.density(t) / ref;
         for (int k = 0; k < 4; ++k) {
           auto u = cold ? Vec(T(0))
                         : bl.momentum(t, (k / 2 + .5) / 2,
@@ -339,12 +339,12 @@ configure(double dt, int nr, int nt, bool cold) {
   p.add("normalize_to_ion_mass", true);
   p.add("q_e", 1.);
   p.add("ion_mass", 8.);
-  p.add("torus_field_mode", std::string("sane_double_loop"));
-  p.add("torus_loop_p", 2.);
-  p.add("torus_loop_rho_c", .2);
-  p.add("torus_loop_taper_r", 8.);
-  p.add("torus_loop_taper_width", .55);
-  p.add("torus_guide_kappa", .71);
+  if (!p.has("torus_field_mode")) p.add("torus_field_mode", std::string("sane_double_loop"));
+  if (!p.has("torus_loop_p")) p.add("torus_loop_p", 2.);
+  if (!p.has("torus_loop_rho_c")) p.add("torus_loop_rho_c", .2);
+  if (!p.has("torus_loop_taper_r")) p.add("torus_loop_taper_r", 8.);
+  if (!p.has("torus_loop_taper_width")) p.add("torus_loop_taper_width", .55);
+  if (!p.has("torus_guide_kappa")) p.add("torus_guide_kappa", .71);
 }
 
 template <class V>

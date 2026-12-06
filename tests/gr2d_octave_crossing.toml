@@ -1,0 +1,3 @@
+ks_octave_cells = [64,144,256,384]
+patch_dt = 0.00018
+ks_level_sort_intervals = [20,16,12,8,4]

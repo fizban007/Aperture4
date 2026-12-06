@@ -65,3 +65,25 @@ The regression executable `test_gr2d_subcycle` covers co-located neutral
 pairs that separate and cross both ways, the dense-orbit endpoint, inner
 predictor parity, and the reflected and transmitted pulse. The MPI CTest
 `gr2d_subcycle_mpi2` places the split on the rank boundary.
+
+## Independent radial rank groups
+
+For the quiet SANE experiment, `torus_ei_vertB -c config.toml` selects independent patch clocks with `ks_multioctave = true`. The default is false. Each MPI rank owns a contiguous radial slab and the full polar domain. Use one rank per accelerator and `ranks = [world_size, 1]`. One to four strictly increasing internal interfaces give clock strides from 1 through 16. A radius snaps to the nearest downsample-aligned radial face. Cell numbers are zero-based global face indices.
+
+```toml
+ks_multioctave = true
+ks_octave_radii = [2.0, 4.0, 8.0, 16.0]  # alternatively ks_octave_cells
+ks_level_sort_intervals = [20, 20, 20, 20, 20]
+ks_profile_every_macro = 1000
+use_radiation = false
+use_bh_injector = false
+snapshot_interval = 0
+```
+
+The finest step is `dt`. Set `max_steps` to end at a common clock endpoint. The five-level example takes 16 fine steps per macrostep. Sort intervals count updates of each level. Zero disables its periodic sort. The driver samples charge on common endpoints at the least common multiple of the requested fine-tick `rho_interval` and the largest stride. Profile output, including the last profile, must coincide with one of those samples. `ks_timing_only = true` suppresses the final field dump. `ks_trace_bulk = true` writes per-rank intervals suitable for comparing concurrent execution.
+
+The quiet loader uses 16 markers in each fully populated cell, spin 0.99, ion-normalized mass ratio 8, torus temperature 0.04 and radii 6.2 and 12. The comparison evolves the two-correction KS field integrator (implicit weight 0.53), a determinant-one Boris kick with half-step momenta, and a covariant geodesic drift. It uses open radial boundaries with both sponges disabled. It produces additive proper-volume profile tiles instead of stock science/checkpoint output. Recover the magnetic energies, stress, species temperatures, horizon observables and constraint profiles with `tests/analyze_ks_octaves.py`. For an imported snapshot, add its saved time to the elapsed time axis.
+
+For a fresh start, the cut planner minimizes the maximum of (cell work + marker work) / clock stride using the quiet-loader census. Explicit `radial_cuts` are also accepted when they contain every temporal interface. For `-r path/to/synchronous_snapshot.h5`, set `auto_rebalance_radial_cuts = true`. The importer reads the global census, remaps particle cells and momenta, and reads the total D and B from the stock snapshot. Supply `restart_ranks` for a legacy uniform snapshot with a different radial/polar rank arrangement. Both layouts must have the same total rank count. Input snapshots must use this metric, normalization and geometry and contain no live photons. The patch driver has no stochastic radiation/floor systems or native checkpoint writer. `ks_min_ptc_capacity` reserves at least this many marker slots on each rank, including initially empty slabs.
+
+The standalone target uses the same implementation. For example, after building `torus_multioctave`, invoke `torus_multioctave octaves torus 2048 1536 20000 5 disk study.toml` on all ranks. The positional step count is in macrosteps. Set `patch_dt = 0.000625` for the 200 M experiment. Change only `octaves` to `weighted` to run the matched uniform-time Fix 2 control. The test entry point `gr2d_stage23` also resolves to this implementation.

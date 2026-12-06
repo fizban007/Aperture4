@@ -26,7 +26,9 @@ template <class Conf, class PtcData>
 void
 read_radial_particles(H5File& file, const std::string& name, PtcData& pool,
                       size_t number, size_t offset, int rank,
-                      const radial_layout& old, const radial_layout& dst) {
+                      const radial_layout& old, const radial_layout& dst,
+                      const std::vector<int>& collar_faces = {},
+                      int collar_width = 0, int predictor_width = 0) {
   int ranks = (dst.cuts.size() - 1) * dst.polar_ranks;
   require_on_all(number <= INT_MAX,
                  "Particle count exceeds MPI_Alltoallv limit");
@@ -40,10 +42,21 @@ read_radial_particles(H5File& file, const std::string& name, PtcData& pool,
   extent_t<2> old_ext(old_width + 2 * old.gr, old_height + 2 * old.gt);
   std::vector<int> radial_owner(dst.nr);
   std::vector<extent_t<2>> extents;
+  // Ordinary decomposition has zero predictor width. At a temporal seam
+  // the finer rank owns the crossing collar in its predictor storage.
+  std::vector<int> particle_cuts = dst.cuts;
+  for (int face : collar_faces) {
+    auto it = std::lower_bound(dst.cuts.begin(), dst.cuts.end(), face);
+    if (it == dst.cuts.end() || *it != face || it == dst.cuts.begin() ||
+        it + 1 == dst.cuts.end())
+      throw std::invalid_argument("Missing interior particle clock face");
+    particle_cuts[it - dst.cuts.begin()] += collar_width;
+  }
   for (size_t r = 0; r + 1 < dst.cuts.size(); ++r) {
-    std::fill(radial_owner.begin() + dst.cuts[r],
-              radial_owner.begin() + dst.cuts[r + 1], r);
-    extents.emplace_back(dst.cuts[r + 1] - dst.cuts[r] + 2 * dst.gr,
+    std::fill(radial_owner.begin() + particle_cuts[r],
+              radial_owner.begin() + particle_cuts[r + 1], r);
+    int extra = ((r > 0) + (r + 2 < dst.cuts.size())) * predictor_width;
+    extents.emplace_back(dst.cuts[r + 1] - dst.cuts[r] + 2 * dst.gr + extra,
                          height + 2 * dst.gt);
   }
   std::vector<int> owners(number, -1), send(ranks), recv(ranks);
@@ -62,7 +75,7 @@ read_radial_particles(H5File& file, const std::string& name, PtcData& pool,
     int radial = radial_owner[x], polar = y / height;
     owners[i] = radial * dst.polar_ranks + polar;
     ++send[owners[i]];
-    pos[0] = x - dst.cuts[radial] + dst.gr;
+    pos[0] = x - dst.cuts[radial] + dst.gr + (radial ? predictor_width : 0);
     pos[1] = y - polar * height + dst.gt;
     cells[i] = Conf::idx(pos, extents[radial]).linear;
   }

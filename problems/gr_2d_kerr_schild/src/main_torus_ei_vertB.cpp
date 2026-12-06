@@ -40,6 +40,8 @@
 // #define BOOST_MATH_DISABLE_FLOAT128
 // #include "boost/math/special_functions/gamma.hpp"
 
+int run_configured_ks_octaves();
+
 using namespace std;
 
 namespace Aperture {
@@ -290,6 +292,9 @@ main(int argc, char  * argv[]) {
   using value_t = Conf::value_t;
 
   auto &env = sim_environment::instance(&argc, &argv, true);
+
+  if (env.params().has("ks_multioctave") && env.params().get_as<bool>("ks_multioctave", false))
+    return run_configured_ks_octaves();
 
   // env.params().add("log_level", (int64_t)LogLevel::debug);
 

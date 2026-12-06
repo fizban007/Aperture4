@@ -1,18 +1,22 @@
-// Single radial temporal interface on a common KS Yee mesh. Each MPI rank owns
+// Nested radial temporal interfaces on a common KS Yee mesh. Each MPI rank owns
 // a disjoint bulk slab and a bounded predictor halo. No coarse task is called
 // from an ordinary fine tick. MPI is confined to active neighbors.
-#include "gr2d_tile_fixture.hpp"
+#include "ks_tile_integrators.hpp"
 #include "core/mpi_staging_buffer.hpp"
+#include "systems/radial_restart.hpp"
 #include <algorithm>
+#include <filesystem>
+#include <fmt/ranges.h>
 #include <limits>
 #include <mpi.h>
+#include <numeric>
 #ifdef KS_STAGE23_ROCTX
 #include <rocprofiler-sdk-roctx/roctx.h>
 #endif
 
 using namespace ks_tile;
 namespace {
-constexpr int pad = 14, collar = 3;
+#include "ks_octave_layout.hpp"
 struct Range {
   explicit Range(const char* name) {
 #ifdef KS_STAGE23_ROCTX
@@ -26,108 +30,13 @@ struct Range {
   }
 };
 struct Stats {
+  std::vector<std::pair<double, double>> intervals;
+  bool trace = false;
   double bulk = 0, seam = 0, wait = 0, wall = 0;
-  long kicks = 0, visits = 0, sorts = 0, messages = 0, bytes = 0,
-       ordinary_messages = 0, ordinary_visits = 0;
-  long phase_in = 0, phase_out = 0;
+  uint64_t kicks = 0, visits = 0, sorts = 0, messages = 0, bytes = 0,
+           ordinary_messages = 0, ordinary_visits = 0;
+  uint64_t phase_in = 0, phase_out = 0;
 };
-struct Layout {
-  int rank, ranks, nr, nt, split, ratio, low, high, start, stop, left, right,
-      pleft, pright, sm;
-  double lower, dx, h;
-  bool active(int side, bool ordinary) const {
-    if (side == 0 && rank == 0 || side == 1 && rank + 1 == ranks) return false;
-    return !(ordinary && neighbor_ratio(side) != ratio);
-  }
-  int neighbor_ratio(int side) const {
-    return (side == 0 ? low : high) == split && mixed ? 3 - ratio : ratio;
-  }
-  bool mixed;
-};
-
-Layout
-partition(std::string layout, std::string problem, int nr, int nt, int sm,
-          int rank, int ranks) {
-  if (layout != "uniform" && layout != "weighted" && layout != "split" &&
-      layout != "split_fixed" && layout != "split_control")
-    throw std::invalid_argument("unknown spatial/clock layout");
-  if (nr < 2 * pad || nt < 16 || sm < 0 || collar + sm + 3 > pad)
-    throw std::invalid_argument(
-        "mesh or filter stencil exceeds supported predictor strip");
-  bool tor = problem == "torus",
-       mixed = layout == "split" || layout == "split_fixed";
-  const bool align = mixed || layout == "split_control";
-  if (nr % 2 || (mixed && ranks < 2))
-    throw std::runtime_error("invalid time split");
-  // Binary-exact global log increments for the production-shaped runs avoid
-  // a different physical grid when a radial cut changes.
-  double lower = tor ? 0. : std::log(8.), dx = (tor ? 4.5 : std::log(2.)) / nr;
-  double h = tor ? .0012 : .0016;
-  int split = nr / 2;
-  std::vector<double> sum(nr + 1);
-  auto t = torus();
-  for (int i = 0; i < nr; ++i) {
-    int slots = 0;
-    if (tor && layout != "uniform")
-      for (int j = 0; j < nt; ++j)
-        for (double f : {.25, .75}) {
-          double r = std::exp(lower + (i + f) * dx),
-                 th = M_PI * (j + 1 - f) / nt;
-          if (r >= t.r_in && BL(r, th, t.lz).emin < t.emax) slots += 8;
-        }
-    // One marker costs 0.248 cell updates in the eight-GCD uniform-h
-    // calibration. Both weighted arms use the same rounded coefficient.
-    double w = nt + .25 * slots;
-    if ((layout == "split" || layout == "split_control") && i >= split) w *= .5;
-    sum[i + 1] = sum[i] + w;
-  }
-  std::vector<int> cuts(ranks + 1);
-  int inner = ranks == 1
-                  ? 1
-                  : std::clamp(int(std::lround(ranks * sum[split] / sum[nr])),
-                               1, ranks - 1);
-  auto divide = [&](int a, int b, int ra, int rb) {
-    if (b - a < (rb - ra) * (pad + 2))
-      throw std::runtime_error("slabs too narrow for predictor halo");
-    cuts[ra] = a;
-    for (int k = ra + 1; k < rb; ++k) {
-      double wanted = sum[a] + (sum[b] - sum[a]) * double(k - ra) / (rb - ra);
-      int x = std::lower_bound(sum.begin() + a, sum.begin() + b, wanted) -
-              sum.begin();
-      cuts[k] = std::clamp(x, cuts[k - 1] + pad + 2, b - (rb - k) * (pad + 2));
-    }
-    cuts[rb] = b;
-  };
-  if (ranks == 1 || !align)
-    divide(0, nr, 0, ranks);
-  else {
-    divide(0, split, 0, inner);
-    divide(split, nr, inner, ranks);
-  }
-  int lo = cuts[rank], hi = cuts[rank + 1], base = lo - (rank ? pad : 0),
-      end = hi + (rank + 1 < ranks ? pad : 0);
-  int l = 2 + lo - base, r = 2 + hi - base;
-  return {rank,
-          ranks,
-          nr,
-          nt,
-          split,
-          mixed && lo >= split ? 2 : 1,
-          lo,
-          hi,
-          base,
-          end,
-          l,
-          r,
-          l + (align && lo == split ? collar : 0),
-          r + (align && hi == split ? collar : 0),
-          sm,
-          lower,
-          dx,
-          h,
-          mixed};
-}
-
 // Share the owned quadrature measures once. Local fp32 log-coordinate
 // origins can round the same vertex differently. Coulombs and magnetic
 // flux must use exactly one area/dual volume on either side of a handoff.
@@ -184,27 +93,43 @@ struct Port {
 template <class V>
 void
 exchange(const Layout& g, Port<V> (&p)[2], const int (&out)[2],
-         const int (&in)[2], bool ordinary, int tag, Stats& stats) {
-  MPI_Request req[4];
-  int n = 0;
+         const int (&in)[2], int tick, int tag, Stats& stats) {
+  // MPI byte counts are signed int on Frontier. Ordered chunks with the
+  // same tag preserve packet order even for a single large migration.
+  std::array<MPI_Request, 4 * sizeof(V)> requests;
+  int nrequests = 0;
+  auto post = [&](V* ptr, int elems, int peer, int label, bool send) {
+    const size_t size = size_t(elems) * sizeof(V);
+    auto bytes = reinterpret_cast<unsigned char*>(ptr);
+    for (size_t offset = 0; offset < size;) {
+      int n = int(std::min<size_t>(size - offset, INT_MAX));
+      if (send)
+        MPI_Isend(bytes + offset, n, MPI_BYTE, peer, label, MPI_COMM_WORLD,
+                  &requests[nrequests++]);
+      else
+        MPI_Irecv(bytes + offset, n, MPI_BYTE, peer, label, MPI_COMM_WORLD,
+                  &requests[nrequests++]);
+      offset += n;
+      if (send) {
+        ++stats.messages;
+        stats.bytes += n;
+        if (tick % g.macro) ++stats.ordinary_messages;
+      }
+    }
+  };
   for (int s = 0; s < 2; ++s)
-    if (g.active(s, ordinary) && in[s])
-      MPI_Irecv(p[s].host_rx.data(), in[s] * sizeof(V), MPI_BYTE,
-                g.rank + 2 * s - 1, tag + 1 - s, MPI_COMM_WORLD, req + n++);
+    if (g.active(s, tick) && in[s])
+      post(p[s].host_rx.data(), in[s], g.rank + 2 * s - 1, tag + 1 - s, false);
   for (int s = 0; s < 2; ++s)
-    if (g.active(s, ordinary) && out[s]) {
+    if (g.active(s, tick) && out[s]) {
       p[s].tx.copy_prefix_to_host(p[s].host_tx.data(), out[s]);
-      MPI_Isend(p[s].host_tx.data(), out[s] * sizeof(V), MPI_BYTE,
-                g.rank + 2 * s - 1, tag + s, MPI_COMM_WORLD, req + n++);
-      ++stats.messages;
-      stats.bytes += out[s] * sizeof(V);
-      if (ordinary) ++stats.ordinary_messages;
+      post(p[s].host_tx.data(), out[s], g.rank + 2 * s - 1, tag + s, true);
     }
   auto before = MPI_Wtime();
-  MPI_Waitall(n, req, MPI_STATUSES_IGNORE);
+  MPI_Waitall(nrequests, requests.data(), MPI_STATUSES_IGNORE);
   stats.wait += MPI_Wtime() - before;
   for (int s = 0; s < 2; ++s)
-    if (g.active(s, ordinary) && in[s])
+    if (g.active(s, tick) && in[s])
       p[s].rx.copy_prefix_from_host(p[s].host_rx.data(), in[s]);
 }
 struct Migrant {
@@ -259,12 +184,12 @@ class Coupling {
 
   // On equal clocks the two predictor halos need the same filtered source
   // before either Picard evaluation. Otherwise their induced curls differ.
-  void share_sources(bool ordinary) {
+  void share_sources(int tick) {
     const int w = 2 * width, rows = ny;
     auto ext = grid.extent();
     int size[2] = {};
     for (int s = 0; s < 2; ++s)
-      if (g.active(s, true)) {
+      if (g.neighbor_ratio(s) == g.ratio) {
         size[s] = w * rows * 4;
         int first = (s ? g.right : g.left) - width;
         auto buf = flux[s].tx.data();
@@ -279,7 +204,7 @@ class Coupling {
             J, rho);
       }
     if (!size[0] && !size[1]) return;
-    exchange(g, flux, size, size, ordinary, 80, stats);
+    exchange(g, flux, size, size, tick, 80, stats);
     for (int s = 0; s < 2; ++s)
       if (size[s]) {
         int first = (s ? g.right : g.left) - width;
@@ -296,13 +221,13 @@ class Coupling {
       }
   }
 
-  void field_halos(bool ordinary, bool evolved = true) {
+  void field_halos(int tick, bool evolved = true) {
     const auto ext = grid.extent();
     const int rows = ny;
     int sizes[2] = {};
     auto line = edges.data();
     for (int s = 0; s < 2; ++s)
-      if (g.active(s, ordinary)) {
+      if (g.active(s, tick)) {
         int first = s ? g.right - pad : g.left;
         bool same = evolved && g.neighbor_ratio(s) == g.ratio;
         sizes[s] = (6 * pad + (same ? 4 : 0)) * rows;
@@ -323,7 +248,7 @@ class Coupling {
             },
             D, B);
       }
-    exchange(g, fields, sizes, sizes, ordinary, 100, stats);
+    exchange(g, fields, sizes, sizes, tick, 100, stats);
     for (int s = 0; s < 2; ++s)
       if (sizes[s]) {
         int first = s ? g.right : g.left - pad;
@@ -384,16 +309,16 @@ class Coupling {
         data<vector_field<Conf>>("auxE"), data<vector_field<Conf>>("auxH"));
   }
 
-  void advance(T dt, int step, bool ordinary) {
+  void advance(T dt, int step, int tick) {
     double start = MPI_Wtime();
-    Range mark(g.ratio == 2 ? "coarse_bulk" : "fine_bulk");
+    Range mark(g.ratio > 1 ? "coarse_bulk" : "fine_bulk");
     ++stats.kicks;
     stats.visits += pt.number();
-    if (ordinary) stats.ordinary_visits += pt.number();
+    if (tick % g.macro) stats.ordinary_visits += pt.number();
     mover.advance<Scheme::staggered>(dt, step + 1, (step + 1) % period == 0);
     Exec::sync_stream();
     double source_start = MPI_Wtime(), before_wait = stats.wait;
-    share_sources(ordinary);
+    share_sources(tick);
     Exec::sync_stream();
     double source_seconds = MPI_Wtime() - source_start;
     stats.seam += source_seconds - (stats.wait - before_wait);
@@ -423,19 +348,24 @@ class Coupling {
         J);
     solver.iterate_predictor(dt, [&](T wt) { record_edges(wt); });
     solver.assemble_total_fields();
-    if ((step + 1) % 20 == 0) {
+    if (g.sort_interval && (step + 1) % g.sort_interval == 0) {
       mover.sort_particles();
       ++stats.sorts;
     }
     Exec::sync_stream();
-    stats.bulk += MPI_Wtime() - start - source_seconds;
+    const double end = MPI_Wtime();
+    stats.bulk += end - start - source_seconds;
+    if (stats.trace) {
+      stats.intervals.emplace_back(start, source_start);
+      stats.intervals.emplace_back(source_start + source_seconds, end);
+    }
   }
 
-  void reflux(bool ordinary) {
+  void reflux(int tick) {
     int w = width, rows = ny;
     int size[2] = {};
     for (int s = 0; s < 2; ++s)
-      if (g.active(s, ordinary) && g.neighbor_ratio(s) != g.ratio)
+      if (g.active(s, tick) && g.neighbor_ratio(s) != g.ratio)
         size[s] = rows * (4 * w + 4);
     if (!size[0] && !size[1]) return;
     auto ext = grid.extent();
@@ -461,7 +391,7 @@ class Coupling {
             },
             rho);
       }
-    exchange(g, flux, size, size, ordinary, 200, stats);
+    exchange(g, flux, size, size, tick, 200, stats);
     for (int s = 0; s < 2; ++s)
       if (size[s]) {
         int first = s ? g.right - w : g.left;
@@ -528,25 +458,26 @@ class Coupling {
         pt);
   }
 
-  void migrate(bool ordinary) {
-    const bool left = g.active(0, ordinary), right = g.active(1, ordinary);
+  void migrate(int tick) {
+    const bool left = g.active(0, tick), right = g.active(1, tick);
     for (int s = 0; s < 2; ++s)
-      if (g.active(s, ordinary)) counts[s].tx.assign(Exec::exec_tag{}, 0);
+      if (g.active(s, tick)) counts[s].tx.assign(Exec::exec_tag{}, 0);
     pack_migrants(left, right);
     auto ext = grid.extent();
     const int base = g.start;
     bool retry[2] = {};
     int one[2] = {1, 1}, out[2] = {}, in[2] = {};
-    exchange(g, counts, one, one, ordinary, 300, stats);
+    exchange(g, counts, one, one, tick, 300, stats);
     for (int s = 0; s < 2; ++s)
-      if (g.active(s, ordinary)) {
+      if (g.active(s, tick)) {
         out[s] = *counts[s].host_tx.data();
         in[s] = *counts[s].host_rx.data();
         int capacity = migrations[s].tx.size();
         if (out[s] > capacity) {
           // The first pass left every excess slot live. Preserve its packed
           // prefix and collect just those remaining particles on the retry.
-          size_t grown = std::max(size_t(out[s]), 2 * size_t(capacity));
+          size_t grown = std::min<size_t>(
+              INT_MAX, std::max(size_t(out[s]), 2 * size_t(capacity)));
           migrations[s].host_tx.reserve(grown);
           auto prefix = migrations[s].host_tx.data();
           if (capacity) migrations[s].tx.copy_prefix_to_host(prefix, capacity);
@@ -562,7 +493,7 @@ class Coupling {
         }
       }
     if (retry[0] || retry[1]) pack_migrants(retry[0], retry[1]);
-    exchange(g, migrations, out, in, ordinary, 400, stats);
+    exchange(g, migrations, out, in, tick, 400, stats);
     if (pt.number() + in[0] + in[1] > pt.size()) mover.sort_particles();
     if (pt.number() + in[0] + in[1] > pt.size())
       throw std::runtime_error("particle capacity exceeded");
@@ -595,45 +526,49 @@ class Coupling {
       }
   }
 
-  void sync(bool ordinary) {
-    if (!g.active(0, ordinary) && !g.active(1, ordinary)) return;
+  void sync(int tick) {
+    if (!g.active(0, tick) && !g.active(1, tick)) return;
     Range mark("active_neighbor_sync");
     auto t = MPI_Wtime(), old = stats.wait;
-    reflux(ordinary);
-    field_halos(ordinary);
-    migrate(ordinary);
+    reflux(tick);
+    field_halos(tick);
+    migrate(tick);
     Exec::sync_stream();
     stats.seam += MPI_Wtime() - t - (stats.wait - old);
   }
 };
 
+#include "ks_patch_diagnostics.hpp"
+
 void
 start_crossing(Coupling& c) {
   auto& g = c.g;
   auto ext = c.grid.extent();
-  for (int lane = 0; lane < 2; ++lane)
-    for (int side : {-1, 1}) {
-      int i = g.split + lane * collar + (side < 0 ? -1 : 0) - g.start + 2;
-      if (i < g.pleft || i >= g.pright) continue;
-      int j = g.nt / 2 + lane * 6 + side;
-      auto idx = Conf::idx(index_t<2>(i, j), ext);
-      for (int sign : {-1, 1})
-        ptc_append(exec_tags::dynamic{}, c.pt, {side < 0 ? .995 : .005, .4, 0},
-                   {3. * sign, .2, 1.}, idx.linear, 1.,
-                   gen_ptc_type_flag(sign < 0 ? PtcType::electron
-                                              : PtcType::positron));
-    }
+  for (int face : g.faces)
+    for (int lane = 0; lane < 2; ++lane)
+      for (int side : {-1, 1}) {
+        int i = face + lane * collar + (side < 0 ? -1 : 0) - g.start + 2;
+        if (i < g.pleft || i >= g.pright) continue;
+        int j = g.nt / 2 + lane * 6 + side;
+        auto idx = Conf::idx(index_t<2>(i, j), ext);
+        for (int sign : {-1, 1})
+          ptc_append(exec_tags::dynamic{}, c.pt,
+                     {side < 0 ? .995 : .005, .4, 0}, {3. * sign, .2, 1.},
+                     idx.linear, 1.,
+                     gen_ptc_type_flag(sign < 0 ? PtcType::electron
+                                                : PtcType::positron));
+      }
 }
 
 void
-constraints(Coupling& c, double (&peak)[3]) {
+constraints(Coupling& c, int face, double* peak) {
   c.solver.compute_divs_e_b();
   auto& dd = data<scalar_field<Conf>>("divE");
   auto& db = data<scalar_field<Conf>>("divB");
   for (auto f : {&dd, &db, &c.rho}) f->copy_to_host();
   for (int j = 2; j <= c.g.nt + 2; ++j)
     for (int i = c.g.left; i < c.g.right; ++i) {
-      if (std::abs(i + c.g.start - 2 - c.g.split) > 12) continue;
+      if (std::abs(i + c.g.start - 2 - face) > 12) continue;
       auto idx = Conf::idx(index_t<2>(i, j), c.grid.extent());
       double q = c.rho[0][idx], v = dd[0][idx] - q, b = db[0][idx];
       if (!std::isfinite(q + v + b))
@@ -667,6 +602,55 @@ write_disk(Coupling& c, const std::string& prefix) {
   }
 }
 
+// Import a synchronous integer-momentum snapshot into local padded tiles.
+double
+import_snapshot(const std::string& path, Coupling& c, bool collar_owned) {
+  const auto& g = c.g;
+  detail::radial_layout dst{g.cuts, g.nr, g.nt, 2, 2, 1};
+  H5File file(path, H5OpenMode::read_parallel);
+  if (!file.is_valid()) throw std::runtime_error("Cannot open KS snapshot");
+  auto old = detail::snapshot_radial_layout(file, dst, g.ranks);
+  if (file.exists("ph_num")) {
+    auto photons = file.read_vector<uint64_t>("ph_num");
+    if (std::any_of(photons.begin(), photons.end(),
+                    [](uint64_t n) { return n != 0; }))
+      throw std::invalid_argument(
+          "Patch torus evolution has no photon transport");
+  }
+  auto ext = c.grid.extent();
+  auto read = [&](const std::string& name, auto& field) {
+    if (file.shape(name) !=
+        std::vector<hsize_t>{hsize_t(g.nt + 4), hsize_t(g.nr + 4)})
+      throw std::runtime_error("Incompatible KS field or exterior guards: " +
+                               name);
+    file.read_subset(field, name, index_t<2>(g.start, 0), ext,
+                     index_t<2>(0, 0));
+    field.copy_to_device();
+  };
+  for (int k = 0; k < 3; ++k) {
+    read("B" + std::to_string(k + 1), c.B[k]);
+    read("E" + std::to_string(k + 1), c.D[k]);
+  }
+  c.rho.init_dev(Exec::exec_tag{});
+  for (auto key : {"Rho_e", "Rho_p", "Rho_i"}) {
+    auto& species = data<scalar_field<Conf>>(key);
+    read(key, species[0]);
+    Exec::launch(
+        [=] LAMBDA(auto total, auto part) {
+          Exec::loop(size_t(0), ext.size(),
+                     [&] LAMBDA(auto n) { total[n] += part[n]; });
+        },
+        c.rho[0], species[0]);
+  }
+  auto counts = file.read_vector<uint64_t>("ptc_num");
+  auto offset =
+      std::accumulate(counts.begin(), counts.begin() + g.rank, uint64_t(0));
+  detail::read_radial_particles<Conf>(
+      file, "particles", c.pt, counts[g.rank], offset, g.rank, old, dst,
+      collar_owned ? g.faces : std::vector<int>{}, collar, pad);
+  return file.read_scalar<double>("time");
+}
+
 void
 run(const std::string& layout, const std::string& problem, int nr, int nt,
     int steps, int sm, const std::string& prefix) {
@@ -681,16 +665,37 @@ run(const std::string& layout, const std::string& problem, int nr, int nt,
              out = problem == "wave-out";
   if (!tor && !cross && !out && problem != "wave-in")
     throw std::invalid_argument("unknown problem");
-  int period = tor ? 20 / g.ratio : 1;
-  configure(g.h * g.ratio, g.stop - g.start, nt, false);
+  if (g.h <= 0 || !std::isfinite(g.h) || int64_t(steps) * g.macro > INT_MAX)
+    throw std::invalid_argument("invalid fine clock duration");
+  int64_t requested = env.params().get_as<int64_t>("rho_interval", 20);
+  if (requested <= 0 || requested > INT_MAX / g.macro)
+    throw std::invalid_argument("Invalid rho_interval for patch clocks");
+  const int rho_ticks = tor ? std::lcm(int(requested), g.macro) : g.macro;
+  int period = rho_ticks / g.ratio;
+  configure(g.h, g.stop - g.start, nt, false);
   auto& params = env.params();
   params.add("lower", std::vector<double>{g.lower + g.start * g.dx, 0.});
   params.add("size", std::vector<double>{g.dx * (g.stop - g.start), M_PI});
   params.add("rho_interval", int64_t(period));
   params.add("current_smoothing", int64_t(sm));
-  params.add("max_ptc_num",
-             int64_t(tor ? (g.stop - g.start + 20) * nt * 16 : 1024));
+  uint64_t capacity = tor ? g.initial_slots + g.initial_slots / 2 +
+                                uint64_t(2 * pad) * nt + 4096
+                          : 1024;
+  int64_t reserve = params.get_as<int64_t>("ks_min_ptc_capacity", 0);
+  if (reserve < 0)
+    throw std::invalid_argument("Negative local particle reserve");
+  capacity = std::max(capacity, uint64_t(reserve));
+  if (capacity > INT_MAX ||
+      uint64_t(g.stop - g.start + 4) * (nt + 4ull) >= INT_MAX)
+    throw std::invalid_argument(
+        "Patch exceeds the local index range; increase the rank count");
+  params.add("max_ptc_num", int64_t(capacity));
+  // This grid spans just one padded patch. Global ownership was consumed by
+  // partition().
+  if (params.has("radial_cuts"))
+    params.add("radial_cuts", std::vector<int64_t>{});
   grid_ks_t<Conf> grid;
+  params.add("dt", g.h * g.ratio);
   grid.offset[0] = g.start;
   share_measures(grid, g);
   params.add("lower", std::vector<double>{g.lower, 0.});
@@ -700,10 +705,22 @@ run(const std::string& layout, const std::string& problem, int nr, int nt,
   // Start the crossing regression with empty packets to exercise the growth
   // path.
   Coupling c(g, grid, *mover, *solver, period, cross ? 0 : 16 * nt);
-  if (tor) {
-    if (!init_sane_torus_field(c.B, grid, torus(), .0587437841858445))
+  const auto restart = params.get_as<std::string>("ks_restart_snapshot", "");
+  if (!restart.empty()) {
+    auto t0 = import_snapshot(restart, c,
+                              layout == "octaves" || layout == "split" ||
+                                  layout == "split_fixed" ||
+                                  layout == "split_control");
+    if (!rank)
+      Logger::print_info(
+          "Imported synchronized torus snapshot at t={} (times below are "
+          "elapsed)",
+          t0);
+  } else if (tor) {
+    if (!init_sane_torus_field(c.B, grid, torus(), g.bp))
       throw std::runtime_error("missing SANE field");
-    initialize_particles(grid, torus(), false, g.pleft, g.pright, true);
+    initialize_particles(grid, torus(), false, g.pleft, g.pright, true,
+                         g.density);
     c.D.set_values(2, [](auto x, auto th, auto) {
       return .007 *
              std::exp(-square((std::exp(x) - 12.) / 1.4) -
@@ -733,20 +750,40 @@ run(const std::string& layout, const std::string& problem, int nr, int nt,
     probe.open(file + ".wave");
     probe.exceptions(std::ios::badbit | std::ios::failbit);
   }
-  double peak[3] = {};
+  std::vector<double> peak(3 * g.faces.size(), 0.);
+  int output = params.get_as<int64_t>("ks_profile_every_macro", 0);
+  if (output < 0 || (output && ((int64_t(output) * g.macro) % rho_ticks ||
+                                (int64_t(steps) * g.macro) % rho_ticks)))
+    throw std::invalid_argument(
+        "Profile output must coincide with a charge deposit on every level");
+  bool perf = params.get_as<bool>("ks_timing_only", false);
+  c.stats.trace = params.get_as<bool>("ks_trace_bulk", false);
+  if (output) write_profile(c, file + ".p0");
+  size_t hbm = 0;
+  auto mem = [&]() {
+#if defined(__HIPCC__) && defined(GPU_ENABLED)
+    size_t free = 0, total = 0;
+    if (hipMemGetInfo(&free, &total) != hipSuccess)
+      throw std::runtime_error("hipMemGetInfo");
+    hbm = std::max(hbm, total - free);
+#endif
+  };
+  mem();
   MPI_Barrier(MPI_COMM_WORLD);
   auto t = MPI_Wtime();
   for (int k = 0; k < steps; ++k) {
-    c.advance(T(g.h * g.ratio), g.ratio == 2 ? k : 2 * k, false);
-    {
-      Range tick("ordinary_inner_tick");
-      if (g.ratio == 1) {
-        c.sync(true);
-        c.advance(T(g.h), 2 * k + 1, true);
-      }
+    // Each rank walks only its own clock. Interior levels synchronize each
+    // side independently at the common endpoint of those two neighbors.
+    for (int sub = g.ratio; sub <= g.macro; sub += g.ratio) {
+      int tick = k * g.macro + sub;
+      c.advance(T(g.h * g.ratio), tick / g.ratio - 1, tick);
+      c.sync(tick);
     }
-    c.sync(false);
-    if (cross) constraints(c, peak);
+    if (output && ((k + 1) % output == 0 || k + 1 == steps))
+      write_profile(c, file + ".p" + std::to_string(k + 1));
+    if (cross)
+      for (size_t f = 0; f < g.faces.size(); ++f)
+        constraints(c, g.faces[f], peak.data() + 3 * f);
     if (!tor && !cross && k % 2 == 1) {
       for (double r : {10.7, 11.9}) {
         int gi = std::lround((std::log(r) - g.lower) / g.dx);
@@ -754,50 +791,66 @@ run(const std::string& layout, const std::string& problem, int nr, int nt,
         auto idx =
             Conf::idx(index_t<2>(gi - g.start + 2, 2 + nt / 2), grid.extent());
         c.D[2].copy_to_host(idx.linear, 1);
-        probe << std::setprecision(10) << 2 * (k + 1) * g.h << " " << r << " "
-              << c.D[2][idx] << "\n";
+        probe << std::setprecision(10) << g.macro * (k + 1) * g.h << " " << r
+              << " " << c.D[2][idx] << "\n";
       }
     }
   }
   Exec::sync_stream();
   c.stats.wall = MPI_Wtime() - t;
+  mem();
+  if (c.stats.trace) {
+    std::ofstream timings(file + ".trace");
+    timings << std::setprecision(14);
+    for (auto ab : c.stats.intervals)
+      timings << ab.first - t << " " << ab.second - t << "\n";
+  }
+  Logger::print_info_all("PATCH_MEM hbm_bytes={} live_start={} stride={}", hbm,
+                         n0, g.ratio);
   auto cells = host_values(c.pt.cell, c.pt.number());
-  int live = 0, travel[4] = {};
+  uint64_t live = 0;
+  std::vector<int> travel(g.faces.size() * 4);
   for (auto cell : cells)
     if (cell != empty_cell) {
       ++live;
       if (!cross) continue;
       auto pos = get_pos(Conf::idx(cell, grid.extent()), grid.extent());
       int i = pos[0] + g.start - 2;
-      for (int lane = 0; lane < 2; ++lane) {
-        int j = nt / 2 + lane * 6, face = g.split + lane * collar;
-        if (pos[1] == j - 1 && i >= face) ++travel[2 * lane];
-        if (pos[1] == j + 1 && i < face) ++travel[2 * lane + 1];
-      }
+      for (size_t f = 0; f < g.faces.size(); ++f)
+        for (int lane = 0; lane < 2; ++lane) {
+          int j = nt / 2 + lane * 6, face = g.faces[f] + lane * collar;
+          if (std::abs(i - face) > 12) continue;
+          if (pos[1] == j - 1 && i >= face) ++travel[4 * f + 2 * lane];
+          if (pos[1] == j + 1 && i < face) ++travel[4 * f + 2 * lane + 1];
+        }
     }
   if (cross) {
-    MPI_Allreduce(MPI_IN_PLACE, peak, 3, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, travel, 4, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    int total = live;
-    MPI_Allreduce(MPI_IN_PLACE, &total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    long converted[2] = {c.stats.phase_in, c.stats.phase_out};
-    MPI_Allreduce(MPI_IN_PLACE, converted, 2, MPI_LONG, MPI_SUM,
+    bool good = true;
+    MPI_Allreduce(MPI_IN_PLACE, peak.data(), peak.size(), MPI_DOUBLE, MPI_MAX,
                   MPI_COMM_WORLD);
-    if (g.mixed && (converted[0] < 1 || converted[1] < 1))
-      throw std::runtime_error("missing directional stagger conversion");
-    if (!rank)
-      std::cout << "CROSS " << std::setprecision(12) << peak[0] << " "
-                << peak[1] << " " << peak[2] << " " << total << " " << travel[0]
-                << " " << travel[1] << " " << travel[2] << " " << travel[3]
-                << std::endl;
-    if (total != 8 || *std::min_element(travel, travel + 4) != 1 ||
-        !(peak[0] > 0) || peak[1] / peak[0] > 3e-6 || peak[2] / peak[0] > 2e-8)
-      throw std::runtime_error("seam constraint/crossing regression");
+    MPI_Allreduce(MPI_IN_PLACE, travel.data(), travel.size(), MPI_INT, MPI_SUM,
+                  MPI_COMM_WORLD);
+    uint64_t total = live;
+    MPI_Allreduce(MPI_IN_PLACE, &total, 1, MPI_UINT64_T, MPI_SUM,
+                  MPI_COMM_WORLD);
+    for (size_t f = 0; f < g.faces.size(); ++f) {
+      auto p = peak.data() + 3 * f;
+      if (!rank)
+        std::cout << "CROSS " << std::setprecision(12) << p[0] << " " << p[1]
+                  << " " << p[2] << " " << total << " " << travel[4 * f] << " "
+                  << travel[4 * f + 1] << " " << travel[4 * f + 2] << " "
+                  << travel[4 * f + 3] << " face=" << g.faces[f] << std::endl;
+      if (total != 8 * g.faces.size() || !(p[0] > 0) || p[1] > p[0] * 3e-6 ||
+          p[2] > p[0] * 2e-8 ||
+          *std::min_element(travel.begin() + 4 * f,
+                            travel.begin() + 4 * f + 4) < 1)
+        good = false;
+    }
+    if (!good) throw std::runtime_error("seam constraint/crossing regression");
   }
-  if (g.ratio == 2 && (c.stats.kicks != steps || c.stats.ordinary_visits ||
-                       c.stats.ordinary_messages))
-    throw std::runtime_error("coarse tick schedule regression");
-  if (tor) write_disk(c, file);
+  if (c.stats.kicks != int64_t(steps) * g.macro / g.ratio)
+    throw std::runtime_error("patch clock dispatch count mismatch");
+  if (tor && !perf && !output) write_disk(c, file);
   auto& s = c.stats;
   std::ofstream meta(file + ".meta");
   meta.exceptions(std::ios::badbit | std::ios::failbit);
@@ -810,11 +863,99 @@ run(const std::string& layout, const std::string& problem, int nr, int nt,
 }
 }  // namespace
 int
-main(int argc, char** argv) {
+run_configured_ks_octaves() {
+  auto& env = sim_env();
+  auto& p = env.params();
   try {
-    if (argc != 8)
+    auto cells = p.get_as<std::vector<int64_t>>("N");
+    int ranks;
+    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+    if (cells.size() != 2 || cells[0] <= 0 || cells[0] > INT_MAX ||
+        cells[1] <= 0 || cells[1] > INT_MAX ||
+        (p.has("guard") && p.get_as<std::vector<int64_t>>("guard") !=
+                               std::vector<int64_t>{2, 2}) ||
+        (p.has("ranks") && p.get_as<std::vector<int64_t>>("ranks") !=
+                               std::vector<int64_t>{ranks, 1}))
+      throw std::invalid_argument(
+          "Independent KS clocks require ranks=[world_size,1] and guard=[2,2]");
+    if (p.get_as<int64_t>("damping_length", 0) ||
+        p.get_as<int64_t>("damping_length_horizon", 0) ||
+        p.get_as<bool>("ks_inner_excision", false) ||
+        !p.get_as<bool>("use_implicit", true) ||
+        std::abs(p.get_as<double>("implicit_beta", .53) - .53) > 1e-10)
+      throw std::invalid_argument(
+          "Patch study uses beta=.53 Picard and open radial boundaries without "
+          "a sponge or excision");
+    if (p.get_as<bool>("use_radiation", true) ||
+        p.get_as<bool>("use_bh_injector", false) ||
+        p.get_as<bool>("ks_subcycle", false) ||
+        p.get_as<int64_t>("snapshot_interval", 0) > 0)
+      throw std::invalid_argument(
+          "Clock study uses radiation-free, floor-free patches with macro "
+          "profile output only");
+    if (p.get_as<double>("bh_spin", spin) != spin ||
+        p.get_as<double>("ion_mass", 8.) != 8. ||
+        !p.get_as<bool>("normalize_to_ion_mass", true) ||
+        p.get_as<double>("q_e", 1.) != 1. ||
+        p.get_as<double>("torus_temp", .04) != .04 ||
+        p.get_as<double>("torus_r_lower", 6.2) != 6.2 ||
+        p.get_as<double>("torus_r_max", 12.) != 12. ||
+        p.get_as<int64_t>("ppc", 16) != 16)
+      throw std::invalid_argument(
+          "Clock study uses the a=.99, mu=8 ion-normalized, T=.04 quiet "
+          "16-marker torus");
+    auto faces =
+        p.has("ks_octave_cells")
+            ? p.get_as<std::vector<int64_t>>("ks_octave_cells").size()
+            : (p.has("ks_octave_radii")
+                   ? p.get_as<std::vector<double>>("ks_octave_radii").size()
+                   : 1);
+    if (faces < 1 || faces > 4)
+      throw std::invalid_argument("Need 1 to 4 clock interfaces");
+    int ratio = 1 << faces;
+    auto steps = p.get_as<int64_t>("max_steps", 0);
+    if (env.is_restart()) {
+      p.add("ks_restart_snapshot", env.restart_file());
+      env.finish_restart();  // the patch reader handles the saved global mesh
+    }
+    if (p.has("ks_restart_snapshot")) {
+      H5File file(p.get_as<std::string>("ks_restart_snapshot"),
+                  H5OpenMode::read_parallel);
+      if (!file.is_valid())
+        throw std::runtime_error("Cannot open patch restart");
+      steps -= file.read_scalar<uint32_t>("step");
+    }
+    if (steps <= 0 || steps > INT_MAX || steps % ratio)
+      throw std::invalid_argument(
+          "Remaining fine steps must end on a synchronized macrostep");
+    p.add("patch_dt", p.get_as<double>("dt", 0.));
+    if (!p.has("ks_profile_every_macro") && p.has("fld_output_interval")) {
+      auto fine = p.get_as<int64_t>("fld_output_interval", 0);
+      if (fine < 0 || fine % ratio)
+        throw std::invalid_argument(
+            "Field output must coincide with macrosteps");
+      p.add("ks_profile_every_macro", fine / ratio);
+    }
+    auto dir =
+        std::filesystem::path(p.get_as<std::string>("output_dir", "Data"));
+    std::filesystem::create_directories(dir);
+    run("octaves", "torus", int(cells[0]), int(cells[1]), int(steps / ratio),
+        p.get_as<int64_t>("current_smoothing", 5), (dir / "disk").string());
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 2);
+    return 2;
+  }
+}
+
+int
+run_ks_patch(int argc, char** argv) {
+  try {
+    if (argc != 8 && argc != 9)
       throw std::invalid_argument(
           "layout problem Nr Ntheta macrosteps smoothing output_prefix");
+    if (argc == 9) sim_env(nullptr, nullptr, true).params().parse(argv[8]);
     run(argv[1], argv[2], std::stoi(argv[3]), std::stoi(argv[4]),
         std::stoi(argv[5]), std::stoi(argv[6]), argv[7]);
   } catch (const std::exception& e) {
@@ -824,4 +965,5 @@ main(int argc, char** argv) {
     if (mpi) MPI_Abort(MPI_COMM_WORLD, 2);
     return 2;
   }
+  return 0;
 }

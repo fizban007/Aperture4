@@ -1,4 +1,4 @@
-#include "gr2d_tile_fixture.hpp"
+#include "../problems/gr_2d_kerr_schild/src/ks_tile_integrators.hpp"
 
 using namespace ks_tile;
 namespace {

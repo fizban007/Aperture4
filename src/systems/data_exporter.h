@@ -57,6 +57,11 @@ class data_exporter : public system_t {
   void update(double time, uint32_t step) override;
   void register_data_components() override;
 
+  // A patch grid includes evolved predictor cells beyond its MPI-owned slab.
+  // Use the owned rectangle for files, retaining the actual array stride.
+  void set_radial_output_slab(const std::vector<int>& cuts, int rank,
+                              int fine_ticks);
+  void resume_output_series(const std::string& filename, H5File& snapshot);
   void write_grid();
   void write_xmf_head(std::ofstream& fs);
   void write_xmf_step_header(std::string& buffer, double time);
@@ -159,6 +164,9 @@ class data_exporter : public system_t {
   /// Sets the directory of all the data files
   std::string m_output_dir = "Data/";
 
+  std::vector<int> m_slab_cuts;
+  index_t<Conf::dim> m_source_offset{};
+  int m_endpoint_ticks = 1;
   int m_fld_num = 0;
   int m_ptc_num = 0;
   int m_ptc_output_interval = 1;

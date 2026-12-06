@@ -77,6 +77,42 @@ data_exporter<Conf, ExecPolicy>::data_exporter(
 }
 
 template <typename Conf, template <class> class ExecPolicy>
+void
+data_exporter<Conf, ExecPolicy>::set_radial_output_slab(
+    const std::vector<int>& cuts, int rank, int fine_ticks) {
+  m_endpoint_ticks = fine_ticks;
+  const int lo = cuts.at(rank), hi = cuts.at(rank + 1);
+  if (lo < m_grid.offset[0] || hi > m_grid.offset[0] + m_grid.N[0] ||
+      lo % m_downsample || hi % m_downsample)
+    throw std::invalid_argument("Output slab outside patch or misaligned");
+  m_source_offset[0] = lo - m_grid.offset[0];
+  m_slab_cuts = cuts;
+  m_global_ext[0] = cuts.back() / m_downsample;
+  m_global_ext.get_strides();
+  m_output_grid.offset[0] = lo / m_downsample;
+  m_output_grid.N[0] = (hi - lo) / m_downsample;
+  m_output_grid.dims[0] = m_output_grid.N[0] + 2 * m_grid.guard[0];
+  tmp_grid_data.resize(m_output_grid.extent_less());
+}
+
+template <typename Conf, template <class> class ExecPolicy>
+void
+data_exporter<Conf, ExecPolicy>::resume_output_series(
+    const std::string& filename, H5File& snapshot) {
+  m_fld_num = snapshot.read_scalar<int>("output_fld_num");
+  m_ptc_num = snapshot.read_scalar<int>("output_ptc_num");
+  m_current_snapshot =
+      (snapshot.read_scalar<int>("current_snapshot") + 1) % m_num_snapshots;
+  if (is_root()) {
+    auto source = fs::canonical(filename).replace_extension(".xmf");
+    if (fs::exists(source) &&
+        fs::equivalent(source.parent_path(), m_output_dir))
+      fs::copy_file(source, fs::path(m_output_dir) / "data.xmf",
+                    fs::copy_options::overwrite_existing);
+  }
+}
+
+template <typename Conf, template <class> class ExecPolicy>
 data_exporter<Conf, ExecPolicy>::~data_exporter() {
   if (m_xmf.is_open()) {
     m_xmf.close();
@@ -213,8 +249,12 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
   // When output_on_initial_step=false, suppress the file output that would
   // otherwise fire at step 0 (the initial dump). Snapshots already require
   // step > 0, so they need no guard.
+  auto due = [&](uint32_t interval) {
+    return interval &&
+           (step == 0 || step % interval < uint32_t(m_endpoint_ticks));
+  };
   bool skip_initial = (step == 0 && !m_output_on_initial_step);
-  if (!skip_initial && step % m_fld_output_interval == 0) {
+  if (!skip_initial && due(m_fld_output_interval)) {
     begin_output();
     // timer::stamp("write_field");
     // Output downsampled fields!
@@ -229,7 +269,11 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
     datafile.write(time, "time");
 
     if (!m_xmf.is_open() && is_root()) {
-      m_xmf.open(m_output_dir + "data.xmf");
+      if (m_fld_num && fs::exists(m_output_dir + "data.xmf"))
+        m_xmf.open(m_output_dir + "data.xmf",
+                   std::ios::in | std::ios::out | std::ios::ate);
+      else
+        m_xmf.open(m_output_dir + "data.xmf");
     }
     write_xmf_step_header(m_xmf_buffer, time);
 
@@ -255,12 +299,12 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
       write_xmf_step_close(m_xmf_buffer);
       write_xmf_tail(m_xmf_buffer);
 
-      if (m_fld_num == 0) {
+      if (m_xmf.tellp() == std::streampos(0)) {
         write_xmf_head(m_xmf);
       } else {
         m_xmf.seekp(-26, std::ios_base::end);
       }
-      m_xmf << m_xmf_buffer;
+      m_xmf << m_xmf_buffer << std::flush;
       m_xmf_buffer = "";
     }
 
@@ -270,7 +314,8 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
     //                                  "write_field");
   }
 
-  if (!skip_initial && m_ptc_output_interval > 0 && step % m_ptc_output_interval == 0) {
+  if (!skip_initial && m_ptc_output_interval > 0 &&
+      due(m_ptc_output_interval)) {
     begin_output();
     // Output tracked particles!
     std::string filename =
@@ -302,7 +347,7 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
     // interval rule
     if (it.second->m_special_output_interval == 0) continue;
 
-    if (!skip_initial && step % it.second->m_special_output_interval == 0) {
+    if (!skip_initial && due(it.second->m_special_output_interval)) {
       begin_output();
       // Specifically write output file for this data component
 
@@ -327,29 +372,38 @@ data_exporter<Conf, ExecPolicy>::update(double dt, uint32_t step) {
     }
   }
 
+  if (!m_slab_cuts.empty() && step && due(m_special_snapshot_interval) &&
+      !due(m_snapshot_interval)) {
+    begin_output();
+    auto name = fmt::format("snapshot{}.h5", step);
+    if (!write_snapshot((fs::path(m_output_dir) / name).string(), step, time))
+      throw std::runtime_error("Permanent patch checkpoint failed");
+  }
   // Save snapshot
-  if (m_snapshot_interval > 0 && step % m_snapshot_interval == 0 && step > 0) {
+  if (m_snapshot_interval > 0 && due(m_snapshot_interval) && step > 0) {
     begin_output();
     std::string snapshot_name("snapshot");
     snapshot_name += std::to_string(m_current_snapshot) + ".h5";
     bool snapshot_ok = write_snapshot(
         (fs::path(m_output_dir) / snapshot_name).string(), step, time);
+    if (!snapshot_ok && !m_slab_cuts.empty())
+      throw std::runtime_error("Patch checkpoint failed");
     if (snapshot_ok) {
       update_latest_symlink(snapshot_name);
     }
     // On failure keep the symlink and the rotation slot where they are, so the
     // last good snapshot stays reachable and the next attempt retries this
     // slot rather than consuming the one holding the last good state.
-    if (m_special_snapshot_interval > 0 && step % m_special_snapshot_interval == 0 && step > 0) {
+    if (m_special_snapshot_interval > 0 && due(m_special_snapshot_interval) &&
+        step > 0) {
       // Permanent named snapshot -- do NOT update the rotating "latest" symlink.
       std::string special_name = std::string("snapshot") + std::to_string(step) + ".h5";
-      write_snapshot((fs::path(m_output_dir) / special_name).string(), step,
-                     time);
+      if (!write_snapshot((fs::path(m_output_dir) / special_name).string(),
+                          step, time) &&
+          !m_slab_cuts.empty())
+        throw std::runtime_error("Permanent patch checkpoint failed");
     }
-    // Rotate only after the special snapshot has been written: write_snapshot
-    // derives its companion .xmf name from m_current_snapshot, so advancing
-    // the counter first would make the special snapshot overwrite the *other*
-    // slot's .xmf file.
+    // Both copies describe the same resume point and rotation slot.
     if (snapshot_ok) {
       m_current_snapshot += 1;
       m_current_snapshot = m_current_snapshot % m_num_snapshots;
@@ -400,6 +454,12 @@ data_exporter<Conf, ExecPolicy>::write_snapshot(const std::string& filename,
       write_ptc_snapshot(*ptr, it.first, snapfile);
       // Also write particle numbers of each rank
       size_t ptc_num = ptr->number();
+      if (!m_slab_cuts.empty()) {
+        uint32_t next = 0;
+        ptr->ptc_id().copy_prefix_to_host(&next, 1);
+        snapfile.write_parallel(&next, 1, m_comm->size(), m_comm->rank(), 1, 0,
+                                "ks_next_ptc_id");
+      }
       int num_ranks = 1;
       int rank = 0;
       if (is_multi_rank()) {
@@ -437,9 +497,10 @@ data_exporter<Conf, ExecPolicy>::write_snapshot(const std::string& filename,
   snapfile.write(m_ptc_output_interval, "output_ptc_interval");
   snapfile.write(m_current_snapshot, "current_snapshot");
   if constexpr (Conf::dim == 2) {
-    if (!m_grid.radial_cuts().empty()) {
+    const auto& cuts = m_slab_cuts.empty() ? m_grid.radial_cuts() : m_slab_cuts;
+    if (!cuts.empty()) {
       detail::radial_layout layout{
-          m_grid.radial_cuts(),
+          cuts,
           int(m_global_ext[0] * m_downsample),
           int(m_global_ext[1] * m_downsample),
           m_grid.guard[0],
@@ -464,8 +525,9 @@ data_exporter<Conf, ExecPolicy>::write_snapshot(const std::string& filename,
   // if no field output has been written (a snapshot before the first
   // output step); copy_file would throw after the snapshot itself is good.
   std::string xmf_file = m_output_dir + "data.xmf";
-  std::string xmf_snapshot_file = m_output_dir + "snapshot" + std::to_string(m_current_snapshot) + ".xmf";
-  if (fs::exists(xmf_file)) {
+  auto xmf_snapshot_file =
+      fs::path(filename).replace_extension(".xmf").string();
+  if (is_root() && fs::exists(xmf_file)) {
     Logger::print_detail("Copying xmf file from {} to {}", xmf_file,
                          xmf_snapshot_file);
 #ifndef USE_BOOST_FILESYSTEM
@@ -511,12 +573,18 @@ data_exporter<Conf, ExecPolicy>::update_latest_symlink(
   // Use a relative target so the symlink survives directory moves.
   fs::create_symlink(target_basename, latest_tmp, ec);
   if (ec) {
+    if (!m_slab_cuts.empty())
+      throw std::runtime_error("Cannot create snapshot_latest: " +
+                               ec.message());
     Logger::print_err("Failed to create snapshot_latest symlink: {}",
                       ec.message());
     return;
   }
   fs::rename(latest_tmp, latest, ec);
   if (ec) {
+    if (!m_slab_cuts.empty())
+      throw std::runtime_error("Cannot publish snapshot_latest: " +
+                               ec.message());
     Logger::print_err("Failed to rename snapshot_latest symlink: {}",
                       ec.message());
   }
@@ -638,6 +706,11 @@ data_exporter<Conf, ExecPolicy>::load_snapshot(const std::string& filename,
         m_comm->get_total_num_offset(ptc_num, total, offset);
       }
       restore_pool(*ptr, it.first, ptc_num, offset);
+      if (snapfile.exists("ks_next_ptc_id")) {
+        uint32_t next = 0;
+        snapfile.read_subset(&next, 1, "ks_next_ptc_id", rank, 1, 0);
+        ptr->ptc_id().copy_prefix_from_host(&next, 1);
+      }
     } else if (auto* ptr = dynamic_cast<photon_data_t*>(data)) {
       size_t ph_num;
       int rank = 0;
@@ -718,7 +791,7 @@ data_exporter<Conf, ExecPolicy>::write_grid() {
 
   // All data output points are cell centers
   for (auto idx : x1_array.indices()) {
-    auto p = idx.get_pos() * m_downsample + m_grid.guards();
+    auto p = idx.get_pos() * m_downsample + m_grid.guards() + m_source_offset;
     auto x = m_grid.cart_coord(p);
 
     x1_array[idx] = x[0];
@@ -830,20 +903,21 @@ data_exporter<Conf, ExecPolicy>::write_grid_multiarray(
     stagger_t stagger, H5File& file) {
   // if (m_downsample != 1) {
   // if (array.dev_allocated() && tmp_grid_data.dev_allocated()) {
-  //   resample(exec_tags::device{}, array, tmp_grid_data, m_grid.guards(),
-  //   index_t<Conf::dim>{},
+  //   resample(exec_tags::device{}, array, tmp_grid_data, m_grid.guards() +
+  //   m_source_offset, index_t<Conf::dim>{},
   //                stagger, m_output_stagger, m_downsample);
   //   tmp_grid_data.copy_to_host();
   // } else {
-  //   resample(exec_tags::host{}, array, tmp_grid_data, m_grid.guards(),
-  //   index_t<Conf::dim>{},
+  //   resample(exec_tags::host{}, array, tmp_grid_data, m_grid.guards() +
+  //   m_source_offset, index_t<Conf::dim>{},
   //            stagger, m_output_stagger, m_downsample);
   // }
+  const index_t<Conf::dim> first = m_grid.guards() + m_source_offset;
   if (m_resample || m_downsample != 1) {
-    resample(exec_tag{}, array, tmp_grid_data, m_grid.guards(),
-             index_t<Conf::dim>{}, stagger, m_output_stagger, m_downsample);
+    resample(exec_tag{}, array, tmp_grid_data, first, index_t<Conf::dim>{},
+             stagger, m_output_stagger, m_downsample);
   } else {
-    copy(exec_tag{}, tmp_grid_data, array, index_t<Conf::dim>{}, m_grid.guards(),
+    copy(exec_tag{}, tmp_grid_data, array, index_t<Conf::dim>{}, first,
          tmp_grid_data.extent());
   }
   tmp_grid_data.copy_to_host();
@@ -1439,7 +1513,11 @@ data_exporter<Conf, ExecPolicy>::compute_snapshot_ext_offset(
   ext_total = m_global_ext * m_downsample;
   ext = m_grid.extent_less();
   pos_file = m_grid.offsets();
-  pos_array = index_t<Conf::dim>{};
+  pos_array = m_source_offset;
+  if (!m_slab_cuts.empty()) {
+    ext[0] = m_output_grid.N[0] * m_downsample;
+    pos_file[0] = m_output_grid.offset[0] * m_downsample;
+  }
   for (int n = 0; n < Conf::dim; n++) {
     if (pos_file[n] > 0) {
       pos_array[n] += m_grid.guard[n];

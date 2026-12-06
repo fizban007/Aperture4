@@ -52,12 +52,12 @@ std::enable_if_t<Conf::dim == 2>
 damping_boundary(vector_field<Conf>& e, vector_field<Conf>& b,
                  vector_field<Conf>& e0, vector_field<Conf>& b0,
                  int damping_length, typename Conf::value_t damping_coef,
-                 bool damp_to_background = true) {
+                 bool damp_to_background = true, int fine_ticks = 1) {
   typedef typename Conf::idx_t idx_t;
   typedef typename Conf::value_t value_t;
   if (damping_length <= 1) return;
   ExecPolicy<Conf>::launch(
-      [damping_length, damping_coef, damp_to_background] LAMBDA(
+      [damping_length, damping_coef, damp_to_background, fine_ticks] LAMBDA(
           auto e, auto e0, auto b, auto b0) {
         auto& grid = ExecPolicy<Conf>::grid();
         auto ext = grid.extent();
@@ -69,6 +69,7 @@ damping_boundary(vector_field<Conf>& e, vector_field<Conf>& b,
           auto idx = idx_t(index_t<2>(n0, n1), ext);
           value_t lambda =
               1.0f - damping_coef * cube((value_t)i / (damping_length - 1));
+          for (int ticks = fine_ticks; ticks > 1; ticks /= 2) lambda *= lambda;
           if (damp_to_background) {
             e[0][idx] *= lambda;
             e[1][idx] *= lambda;
@@ -1500,16 +1501,24 @@ field_solver_mod<Conf, ExecPolicy,
   else
     iterate_predictor(dt);
 
-  // apply damping boundary condition at outer boundary
+  if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[1])
+    apply_outer_sponge();
+  compute_DdotB_J_B();
+}
 
-  if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[1]) {
+template <typename Conf, template <class> class ExecPolicy>
+void
+field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::apply_outer_sponge(
+    int fine_ticks) {
+  if (m_damping_length <= 1) return;
+  if constexpr (Conf::dim == 2)
+    damping_boundary<Conf, ExecPolicy>(
+        *(this->E), *(this->B), *(this->E0), *(this->B0), m_damping_length,
+        m_damping_coef, m_damp_to_background, fine_ticks);
+  else
     damping_boundary<Conf, ExecPolicy>(*(this->E), *(this->B), *(this->E0),
                                        *(this->B0), m_damping_length,
                                        m_damping_coef, m_damp_to_background);
-  }
-  // this->Etotal->copy_from(*(this->E));
-  // this->Btotal->copy_from(*(this->B));
-  compute_DdotB_J_B();
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -1748,12 +1757,12 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_EB_sqr() {}
 
 template <typename Conf, template <class> class ExecPolicy>
 void
-field_solver_mod<Conf, ExecPolicy,
-                 coord_policy_gr_ks_sph>::compute_DdotB_J_B() {
+field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::compute_DdotB_J_B(
+    bool guard_underflow) {
   auto a = m_a;
   ExecPolicy<Conf>::launch(
-      [a] LAMBDA(auto DdotB, auto Bmag, auto Jmag, auto e, auto b, auto j,
-                 auto grid_ptrs) {
+      [a, guard_underflow] LAMBDA(auto DdotB, auto Bmag, auto Jmag, auto e,
+                                  auto b, auto j, auto grid_ptrs) {
         auto& grid = ExecPolicy<Conf>::grid();
         auto ext = grid.extent();
         // for (auto n0 : grid_stride_range(0, grid.dims[0])) {
@@ -1774,10 +1783,14 @@ field_solver_mod<Conf, ExecPolicy,
 
               DdotB[idx] =
                   Metric_KS::dot_product_u(e_vec, b_vec, a, r, sth, cth);
-              Bmag[idx] = math::sqrt(
-                  Metric_KS::dot_product_u(b_vec, b_vec, a, r, sth, cth));
-              Jmag[idx] = math::sqrt(
-                  Metric_KS::dot_product_u(j_vec, j_vec, a, r, sth, cth));
+              // The spatial norm is positive semidefinite. Near underflow,
+              // the mixed r-phi product can outlive the squared terms.
+              auto b2 = Metric_KS::dot_product_u(b_vec, b_vec, a, r, sth, cth);
+              auto j2 = Metric_KS::dot_product_u(j_vec, j_vec, a, r, sth, cth);
+              Bmag[idx] =
+                  math::sqrt(guard_underflow ? std::max(b2, value_t(0)) : b2);
+              Jmag[idx] =
+                  math::sqrt(guard_underflow ? std::max(j2, value_t(0)) : j2);
             });
       },
       DdotB, Bmag, Jmag, this->Etotal, this->Btotal, this->J,

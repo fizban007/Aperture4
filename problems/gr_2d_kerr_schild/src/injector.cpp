@@ -194,6 +194,9 @@ bh_injector<Conf>::update(double dt, uint32_t step) {
   auto species = Rho.size();
   auto theta_lo = m_theta_lo, theta_hi = m_theta_hi;
 
+  const int first_owned = m_first, end_owned = m_end;
+  const int coarse_first = m_coarse_first, coarse_period = m_coarse_period;
+  const bool coarse_ready = (step / m_rho_interval) % coarse_period == 0;
   // One count per eligible cell keeps the scan independent of macro-pair count.
   m_num_per_cell.assign(typename policy::exec_tag{}, 0);
   policy::launch(
@@ -204,7 +207,11 @@ bh_injector<Conf>::update(double dt, uint32_t step) {
         rng_t<typename policy::exec_tag> rng(states);
         policy::loop(Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
           auto pos = get_pos(idx, ext);
-          if (!grid.is_in_bound(pos)) return;
+          if (!grid.is_in_bound(pos) || pos[0] < first_owned ||
+              pos[0] >= end_owned)
+            return;
+          const bool coarse_source = pos[0] >= coarse_first;
+          if (coarse_source && !coarse_ready) return;
           auto r =
               grid_ks_t<Conf>::radius(grid.template coord<0>(pos[0], true));
           auto th =
@@ -249,7 +256,8 @@ bh_injector<Conf>::update(double dt, uint32_t step) {
           if (floor_pairs > 0 && !(pairs > 0)) return;
           auto p = prob;
           if (rate_limited) {
-            const auto capped = std::min(pairs, rate_cap);
+            const auto capped = std::min(
+                pairs, coarse_source ? coarse_period * rate_cap : rate_cap);
             if (floor_pairs > 0) {
               // A whole quantum per success: throttle the event frequency.
               p = capped / pairs;

@@ -126,12 +126,22 @@ partition(const std::string& layout, const std::string& problem, int nr, int nt,
                   : params.get_as<double>("rebalance_ptc_weight", .25);
   std::vector<int> cuts;
   if (!restart.empty()) {
-    if (!params.get_as<bool>("auto_rebalance_radial_cuts", false))
-      throw std::invalid_argument(
-          "Enable auto_rebalance_radial_cuts for a patch snapshot import");
     cuts = detail::rebalance_snapshot(
         restart, mesh, ranks, std::is_same_v<Conf::idx_t, idx_col_major_t<2>>,
         rates, 2 * pad, &hist);
+    if (!params.get_as<bool>("auto_rebalance_radial_cuts", false)) {
+      H5File file(restart, H5OpenMode::read_parallel);
+      auto saved = detail::snapshot_radial_layout(file, mesh, ranks);
+      if (saved.polar_ranks == 1 &&
+          std::includes(saved.cuts.begin(), saved.cuts.end(), rates.begin(),
+                        rates.end()) &&
+          std::all_of(saved.cuts.begin(), saved.cuts.end(),
+                      [&](int n) { return n % ds == 0; }) &&
+          std::adjacent_find(saved.cuts.begin(), saved.cuts.end(),
+                             [](int x, int y) { return y - x < 2 * pad; }) ==
+              saved.cuts.end())
+        cuts = saved.cuts;
+    }
   } else if (params.has("radial_cuts")) {
     auto saved = params.get_as<std::vector<int64_t>>("radial_cuts");
     if (saved.size() != size_t(ranks + 1) || saved.front() != 0 ||
@@ -148,8 +158,10 @@ partition(const std::string& layout, const std::string& problem, int nr, int nt,
         throw std::invalid_argument(
             "A radial cut is required at each clock face");
   } else {
-    cuts = detail::minimax_radial_cuts(mesh, ranks, hist, ds, 2 * pad, 2 * pad,
-                                       wc, wp, rates, 2 * pad);
+    cuts = detail::minimax_radial_cuts(
+        mesh, ranks, hist, ds, 2 * pad,
+        std::max<int>(2 * pad, params.get_as<int64_t>("damping_length", 0)), wc,
+        wp, rates, 2 * pad);
   }
   int lo = cuts[rank], hi = cuts[rank + 1];
   int base = lo - (rank ? pad : 0), stop = hi + (rank + 1 < ranks ? pad : 0);

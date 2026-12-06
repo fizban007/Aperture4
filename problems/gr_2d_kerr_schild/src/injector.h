@@ -36,6 +36,16 @@ class bh_injector : public system_t {
   static std::string name() { return "bh_injector"; }
 
   bh_injector(const grid_ks_t<Conf>& grid) : m_grid(grid) {}
+  void set_radial_ownership(int first, int end) {
+    m_first = first;
+    m_end = end;
+  }
+  // The fine side samples the shared source footprint when the neighboring
+  // coarse density is fresh. Account for its longer physical rate interval.
+  void set_coarse_source_collar(int first, int cadence) {
+    m_coarse_first = first;
+    m_coarse_period = cadence;
+  }
   virtual ~bh_injector() {}
 
   void init() override;
@@ -45,6 +55,8 @@ class bh_injector : public system_t {
  private:
   using policy = exec_policy_dynamic<Conf>;
   const grid_ks_t<Conf>& m_grid;
+  int m_first = 0, m_end = std::numeric_limits<int>::max();
+  int m_coarse_first = std::numeric_limits<int>::max(), m_coarse_period = 1;
   double m_inj_start_time = 250.0;
   value_t m_r_min_factor = 1.02, m_r_max = 3.5;
   value_t m_inj_thr = 0, m_sigma_thr = 20, m_density_floor = 0;

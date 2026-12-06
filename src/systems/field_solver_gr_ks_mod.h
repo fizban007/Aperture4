@@ -59,7 +59,8 @@ class field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>
   virtual void compute_divs_e_b() override;
   virtual void compute_flux() override;
   virtual void compute_EB_sqr() override;
-  void compute_DdotB_J_B();
+  void compute_DdotB_J_B(bool guard_underflow = false);
+  void apply_outer_sponge(int fine_ticks = 1);
 
   void iterate_predictor(double dt);
   // The two accepted Picard quadrature weights multiply the live Yee line EMFs.

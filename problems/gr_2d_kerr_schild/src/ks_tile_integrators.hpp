@@ -111,6 +111,36 @@ class Mover : public Base {
         *ptc, *E, *B);
   }
 
+  // A fresh quiet start has coincident ion/electron shapes. Populate the
+  // species diagnostics at t=0 using exactly the mover's endpoint deposit.
+  void initialize_charge(uint32_t rank) {
+    const auto charges = m_charges;
+    const auto n = ptc->number();
+    Exec::launch(
+        [=] LAMBDA(auto pt, auto j, auto rho, auto total) {
+          auto ext = Exec::grid().extent();
+          Exec::loop(size_t(0), n, [&] LAMBDA(size_t k) {
+            auto c = read_slot(pt, k);
+            c.new_x = c.x;
+            c.dc.set(0);
+            c.weight = charges[c.sp] * pt.weight[k];
+            deposit_t<2, Conf::spline_t, true>{}(
+                c, j, rho, total, Conf::idx(c.cell, ext), ext, T(1), true);
+            pt.id[k] = (uint64_t(rank) << 32) | k;
+            pt.aux1[k] = T(0);
+#ifdef PARA_PERP
+            pt.work_para[k] = pt.work_perp[k] = pt.work_curv[k] = T(0);
+#endif
+          });
+        },
+        *ptc, *J, Rho, *rho_total);
+    uint32_t next = n;
+    ptc->ptc_id().copy_prefix_from_host(&next, 1);
+    m_coord_policy->template process_J_Rho<Exec>(*J, Rho, *rho_total, T(1),
+                                                 true);
+    filter_current(m_filter_times, 0);
+  }
+
   void save_endpoints(T dt) {
     auto count = ptc->number();
     if (cache.size() != count) cache.resize(count);

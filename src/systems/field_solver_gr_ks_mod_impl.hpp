@@ -968,6 +968,13 @@ template <typename Conf, template <class> class ExecPolicy>
 void
 field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
     double dt) {
+  iterate_predictor(dt, {});
+}
+
+template <typename Conf, template <class> class ExecPolicy>
+void
+field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
+    double dt, const std::function<void(value_t)>& record_flux) {
   // The following implements the 2nd order predictor-corrector scheme, aka Heun
   // method
 
@@ -976,6 +983,8 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
   // Compute the RHS at the current time step n
   compute_dB_dt(*m_dB_dt, *(this->B), *(this->E));
   compute_dD_dt(*m_dD_dt, *(this->B), *(this->E), *(this->J));
+
+  if (record_flux) record_flux(dt * this->m_alpha);
 
   // Construct the Euler estimate for the next time step n+1 as a single fused
   // kernel over all 6 components: tmp = U^n + dt * dU_dt. Same arithmetic
@@ -1011,6 +1020,8 @@ field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>::iterate_predictor(
     // Compute the RHS using new values at n+1
     compute_dB_dt(*m_tmpdB_dt, *m_tmpB, *m_tmpD);
     compute_dD_dt(*m_tmpdD_dt, *m_tmpB, *m_tmpD, *(this->J));
+
+    if (i == 1 && record_flux) record_flux(dt * this->m_beta);
 
     // Set new B and D at n+1: tmp = U^n + dt*beta*dU_dt(guess) +
     // dt*alpha*dU_dt(n), fused into one kernel with the same left-to-right

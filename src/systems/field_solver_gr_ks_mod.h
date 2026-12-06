@@ -18,6 +18,7 @@
 #pragma once
 
 #include <limits>
+#include <functional>
 
 #include "data/fields.h"
 #include "framework/environment.h"
@@ -61,6 +62,8 @@ class field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>
   void compute_DdotB_J_B();
 
   void iterate_predictor(double dt);
+  // The two accepted Picard quadrature weights multiply the live Yee line EMFs.
+  void iterate_predictor(double dt, const std::function<void(value_t)>& record_flux);
   void compute_aux_E(const vector_field<Conf>& B, const vector_field<Conf>& D);
   void compute_aux_H(const vector_field<Conf>& B, const vector_field<Conf>& D);
   void compute_dD_dt(vector_field<Conf>& dD_dt, const vector_field<Conf>& B,

@@ -43,6 +43,26 @@ struct Grid {
   int offset[Dim];  //!< The offset of this grid in the global domain
                     //!< decomposition
 
+  // Unequal radial slabs in 2D. The reference frame reproduces the floating
+  // point coordinates of the original uniform mesh, including its quadrature.
+  int radial_neighbor_width[2] = {};
+  int radial_frame_width = 0, radial_frames = 1;
+  value_t radial_origin = 0, radial_frame_size = 0;
+
+  template <typename Fraction>
+  HD_INLINE value_t radial_coord(int anchor, int shift,
+                                 Fraction fraction) const {
+    if (!radial_frame_width)
+      return lower[0] + delta[0] * (anchor + shift - guard[0] + fraction);
+    int global = offset[0] + anchor - guard[0];
+    int frame = global / radial_frame_width;
+    if (frame < 0) frame = 0;
+    if (frame >= radial_frames) frame = radial_frames - 1;
+    value_t origin = radial_origin + frame * radial_frame_size;
+    return origin +
+           delta[0] * (global - frame * radial_frame_width + shift + fraction);
+  }
+
   HOST_DEVICE Grid() = default;
   HOST_DEVICE Grid(const Grid& grid) = default;
 
@@ -106,12 +126,14 @@ struct Grid {
   template <int n>
       HD_INLINE std::enable_if_t <
       n<Dim, value_t> coord(int i, float pos_in_cell) const {
+    if constexpr (Dim == 2 && n == 0) return radial_coord(i, 0, pos_in_cell);
     return (lower[n] + delta[n] * (i - guard[n] + pos_in_cell));
   }
 
   template <int n>
       HD_INLINE std::enable_if_t <
       n<Dim, value_t> coord(int i, double pos_in_cell) const {
+    if constexpr (Dim == 2 && n == 0) return radial_coord(i, 0, pos_in_cell);
     return (lower[n] + delta[n] * (i - guard[n] + pos_in_cell));
   }
 
@@ -128,6 +150,8 @@ struct Grid {
   }
 
   HD_INLINE value_t coord(int dir, int32_t i, double pos_in_cell) const {
+    if constexpr (Dim == 2)
+      if (dir == 0) return radial_coord(i, 0, pos_in_cell);
     if (dir < Dim)
       return lower[dir] + delta[dir] * (i - guard[dir] + pos_in_cell);
     else
@@ -135,6 +159,8 @@ struct Grid {
   }
 
   HD_INLINE value_t coord(int dir, int32_t i, float pos_in_cell) const {
+    if constexpr (Dim == 2)
+      if (dir == 0) return radial_coord(i, 0, pos_in_cell);
     if (dir < Dim)
       return lower[dir] + delta[dir] * (i - guard[dir] + pos_in_cell);
     else

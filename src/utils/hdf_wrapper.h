@@ -70,6 +70,8 @@ class H5File {
   void write_parallel(const T* array, size_t array_size, size_t len_total,
                       size_t idx_dst, size_t len, size_t idx_src,
                       const std::string& name);
+  bool exists(const std::string& name) const;
+  std::vector<hsize_t> shape(const std::string& name) const;
 
   template <typename T, int Dim>
   multi_array<T, Dim> read_multi_array(const std::string& name);

@@ -18,6 +18,7 @@
 #ifndef __GRID_H_
 #define __GRID_H_
 
+#include <vector>
 #include "core/domain_info.h"
 #include "core/grid.hpp"
 #include "framework/system.h"
@@ -35,6 +36,7 @@ class grid_t : public system_t, public Grid<Conf::dim, typename Conf::value_t> {
   static std::string name() { return "grid"; }
 
   typedef Grid<Conf::dim, value_t> base_type;
+  const std::vector<int>& radial_cuts() const { return m_radial_cuts; }
 
   grid_t();
   template <template <class> class ExecPolicy>
@@ -94,6 +96,7 @@ class grid_t : public system_t, public Grid<Conf::dim, typename Conf::value_t> {
   inline size_t size() const { return m_ext.size(); }
 
  protected:
+  std::vector<int> m_radial_cuts;
   extent_t<Conf::dim> m_ext;
 };
 

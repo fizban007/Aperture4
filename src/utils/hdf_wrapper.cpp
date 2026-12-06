@@ -91,6 +91,23 @@ H5File::close() {
   }
 }
 
+bool
+H5File::exists(const std::string& name) const {
+  return m_is_open && H5Lexists(m_file_id, name.c_str(), H5P_DEFAULT) > 0;
+}
+
+std::vector<hsize_t>
+H5File::shape(const std::string& name) const {
+  auto dataset = H5Dopen(m_file_id, name.c_str(), H5P_DEFAULT);
+  if (dataset < 0) throw std::runtime_error("Missing HDF5 dataset " + name);
+  auto space = H5Dget_space(dataset);
+  std::vector<hsize_t> dims(H5Sget_simple_extent_ndims(space));
+  H5Sget_simple_extent_dims(space, dims.data(), nullptr);
+  H5Sclose(space);
+  H5Dclose(dataset);
+  return dims;
+}
+
 H5File
 hdf_create(const std::string& filename, H5CreateMode mode) {
   // auto h5mode =

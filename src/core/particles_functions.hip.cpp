@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "core/particle_migration.hpp"
 #include "core/constant_mem.h"
 #include "core/math.hpp"
 #include "core/typedefs_and_constants.h"
@@ -102,21 +103,7 @@ copy_component_to_buffer(PtcPtrs ptc_data, size_t offset, size_t num,
           //                                                 zone_offset].cell[pos],
           //                                                 ptc_data.cell[n]);
           // Compute particle cell delta
-          int dz = (Conf::dim > 2 ? (zone / 9) - 1 : 0);
-          int dy = (Conf::dim > 1 ? (zone / 3) % 3 - 1 : 0);
-          int dx = zone % 3 - 1;
-          auto idx = Conf::idx(cell, ext);
-          // int dcell =
-          //     -dz * grid.reduced_dim(2) * grid.dims[0] * grid.dims[1] -
-          //     dy * grid.reduced_dim(1) * grid.dims[0] -
-          //     dx * grid.reduced_dim(0);
-
-          // TODO: This needs to be modified if the domain decomp is not uniform
-          ptc_buffers[zone - zone_offset][pos].cell =
-              idx.dec_z(dz * grid.reduced_dim(2))
-                  .dec_y(dy * grid.reduced_dim(1))
-                  .dec_x(dx * grid.reduced_dim(0))
-                  .linear;
+          ptc_buffers[zone - zone_offset][pos].cell = migrated_cell<Conf>(cell, grid, zone);
           // auto cell_after = ptc_buffers[zone - zone_offset][pos].cell;
           // printf("i is %lu, pos is %lu, cell is %u, cell after is (%d, %d),
           // zone is %lu\n",

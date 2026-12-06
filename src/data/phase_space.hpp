@@ -47,6 +47,10 @@ class phase_space : public data_t {
               // const float* lower, const float* upper,
               bool use_log_scale = false, MemType memtype = default_mem_type)
       : m_grid(grid) {
+    if (grid.radial_frame_width &&
+        (downsample <= 0 || grid.N[0] % downsample || grid.N[1] % downsample))
+      throw std::invalid_argument(
+          "Weighted slabs must align with the diagnostic downsample");
     m_downsample = downsample;
     m_log_scale = use_log_scale;
 

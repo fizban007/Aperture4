@@ -252,6 +252,16 @@ if(MPIEXEC_EXECUTABLE)
 endif()
 
 if(TARGET gr_2d_kerr_schild)
+  add_aperture_executable(gr2d_radial_restart_bench gr2d_radial_restart_bench.cpp)
+  target_link_libraries(gr2d_radial_restart_bench gr_2d_kerr_schild)
+  if(MPIEXEC_EXECUTABLE)
+    add_aperture_executable(test_radial_restart test_radial_restart.cpp)
+    target_link_libraries(test_radial_restart Aperture $<TARGET_NAME_IF_EXISTS:Aperture_dev>)
+    aperture_add_test(radial_restart_mpi8 TARGET test_radial_restart LABEL mpi TIMEOUT 300
+      COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/check_radial_restart.py"
+              $<TARGET_FILE:test_radial_restart> "${MPIEXEC_EXECUTABLE}"
+              "${MPIEXEC_NUMPROC_FLAG}" ${_aperture_mpi_preflags})
+  endif()
   add_aperture_executable(gr2d_stage23 gr2d_stage23.cpp)
   target_link_libraries(gr2d_stage23 gr_2d_kerr_schild)
   if(use_hip)

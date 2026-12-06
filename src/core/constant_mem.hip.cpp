@@ -25,12 +25,12 @@ namespace Aperture {
 
 __constant__ uint32_t morton2dLUT_dev[256];
 __constant__ uint32_t morton3dLUT_dev[256];
-__constant__ Grid<1, float> dev_grid_1d_float;
-__constant__ Grid<1, double> dev_grid_1d_double;
-__constant__ Grid<2, float> dev_grid_2d_float;
-__constant__ Grid<2, double> dev_grid_2d_double;
-__constant__ Grid<3, float> dev_grid_3d_float;
-__constant__ Grid<3, double> dev_grid_3d_double;
+__constant__ Grid<1, float> dev_grid_1d_float{};
+__constant__ Grid<1, double> dev_grid_1d_double{};
+__constant__ Grid<2, float> dev_grid_2d_float{};
+__constant__ Grid<2, double> dev_grid_2d_double{};
+__constant__ Grid<3, float> dev_grid_3d_float{};
+__constant__ Grid<3, double> dev_grid_3d_double{};
 __constant__ float dev_charges[max_ptc_types];
 __constant__ float dev_masses[max_ptc_types];
 __constant__ double dev_gauss_xs[5] = {0.1488743389816312, 0.4333953941292472,

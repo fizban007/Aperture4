@@ -24,6 +24,7 @@
 #include "framework/config.h"
 #include "framework/environment.h"
 #include "framework/params_store.h"
+#include "systems/radial_restart.hpp"
 #include "utils/for_each_dual.hpp"
 #include "utils/timer.h"
 #include <mpi.h>
@@ -435,8 +436,27 @@ data_exporter<Conf, ExecPolicy>::write_snapshot(const std::string& filename,
   snapfile.write(m_fld_output_interval, "output_fld_interval");
   snapfile.write(m_ptc_output_interval, "output_ptc_interval");
   snapfile.write(m_current_snapshot, "current_snapshot");
-  int num_ranks = 1;
-  if (m_comm != nullptr) num_ranks = m_comm->size();
+  if constexpr (Conf::dim == 2) {
+    if (!m_grid.radial_cuts().empty()) {
+      detail::radial_layout layout{
+          m_grid.radial_cuts(),
+          int(m_global_ext[0] * m_downsample),
+          int(m_global_ext[1] * m_downsample),
+          m_grid.guard[0],
+          m_grid.guard[1],
+          m_comm ? m_comm->domain_info().mpi_dims[1] : 1};
+      auto write_metadata = [&](const char* name,
+                                const std::vector<int>& values) {
+        if (is_multi_rank())
+          snapfile.write_parallel(values.data(), values.size(), values.size(),
+                                  0, is_root() ? values.size() : 0, 0, name);
+        else
+          snapfile.write(values.data(), values.size(), name);
+      };
+      write_metadata("radial_layout", layout.metadata());
+      write_metadata("radial_cuts", layout.cuts);
+    }
+  }
 
   snapfile.close();
 
@@ -530,6 +550,91 @@ data_exporter<Conf, ExecPolicy>::load_snapshot(const std::string& filename,
   m_current_snapshot = snapfile.read_scalar<int>("current_snapshot") + 1;
   m_current_snapshot = m_current_snapshot % m_num_snapshots;
 
+  detail::radial_layout writer{}, reader{};
+  bool repartition = false;
+  if constexpr (Conf::dim == 2) {
+    if (!m_grid.radial_cuts().empty() || snapfile.exists("radial_cuts")) {
+      const int rr = m_comm ? m_comm->domain_info().mpi_dims[0] : 1;
+      const int rt = m_comm ? m_comm->domain_info().mpi_dims[1] : 1;
+      reader = {m_grid.radial_cuts(),
+                int(m_global_ext[0] * m_downsample),
+                int(m_global_ext[1] * m_downsample),
+                m_grid.guard[0],
+                m_grid.guard[1],
+                rt};
+      if (reader.cuts.empty()) reader.set_uniform(rr);
+      writer = reader;
+      if (snapfile.exists("radial_cuts")) {
+        writer.cuts = snapfile.read_vector<int>("radial_cuts");
+        auto meta = snapfile.read_vector<int>("radial_layout");
+        if (meta.size() != 6) throw std::runtime_error("Invalid radial_layout");
+        writer.polar_ranks = meta[5];
+        if (meta != writer.metadata() || meta[4] <= 0 || meta[5] <= 0 ||
+            int64_t(meta[4]) * meta[5] != rr * rt || writer.nth % meta[5] ||
+            writer.cuts.front() != 0 || writer.cuts.back() != writer.nr ||
+            std::adjacent_find(writer.cuts.begin(), writer.cuts.end(),
+                               std::greater_equal<int>()) != writer.cuts.end())
+          throw std::runtime_error(
+              "Incompatible snapshot geometry or rank count");
+      } else {
+        // Old snapshots have no Cartesian shape. The old topology is the
+        // current topology unless explicitly supplied for a reshaped restart.
+        int old_dims[2] = {rr, rt};
+        if (sim_env().params().has("restart_ranks"))
+          sim_env().params().get_array("restart_ranks", old_dims);
+        if (old_dims[0] <= 0 || old_dims[1] <= 0 ||
+            int64_t(old_dims[0]) * old_dims[1] != rr * rt ||
+            reader.nth % old_dims[1])
+          throw std::runtime_error("Incompatible legacy restart_ranks");
+        writer.set_uniform(old_dims[0]);
+        writer.polar_ranks = old_dims[1];
+      }
+      for (const char* counts : {"ptc_num", "ph_num"})
+        if (snapfile.exists(counts) &&
+            snapfile.shape(counts) != std::vector<hsize_t>{hsize_t(rr * rt)})
+          throw std::runtime_error(
+              "Changing the RNG rank count on restart is unsupported");
+      // Legacy field slabs include both exterior guards. Verify the physical
+      // mesh before decoding rank-local particle cells or entering field I/O.
+      const std::vector<hsize_t> field_shape{
+          hsize_t(reader.nth + 2 * reader.gt),
+          hsize_t(reader.nr + 2 * reader.gr)};
+      for (const auto& item : sim_env().data_map()) {
+        if (!item.second->include_in_snapshot()) continue;
+        if (dynamic_cast<scalar_field<Conf>*>(item.second.get()) ||
+            dynamic_cast<vector_field<Conf>*>(item.second.get())) {
+          auto key =
+              item.first +
+              (dynamic_cast<vector_field<Conf>*>(item.second.get()) ? "1" : "");
+          if (snapfile.shape(key) != field_shape)
+            throw std::runtime_error("Incompatible snapshot field geometry: " +
+                                     key);
+        }
+        if (auto* rng =
+                dynamic_cast<rng_states_t<exec_tag>*>(item.second.get())) {
+          if (snapfile.shape(item.first) !=
+              std::vector<hsize_t>{hsize_t(rng->size()) * 4 * rr * rt})
+            throw std::runtime_error(
+                "Incompatible snapshot RNG rank/lane count");
+        }
+      }
+      repartition = writer.cuts != reader.cuts ||
+                    writer.polar_ranks != reader.polar_ranks;
+    }
+  }
+  auto restore_pool = [&](auto& pool, const std::string& key, size_t count,
+                          size_t offset) {
+    if constexpr (Conf::dim == 2) {
+      if (repartition) {
+        detail::read_radial_particles<Conf>(snapfile, key, pool, count, offset,
+                                            m_comm ? m_comm->rank() : 0, writer,
+                                            reader);
+        return;
+      }
+    }
+    read_ptc_snapshot(pool, key, snapfile, count, offset);
+  };
+
   // Walk over all data components and read them from the snapshot file
   // according to their `include_in_snapshot`
   for (auto& it : sim_env().data_map()) {
@@ -562,7 +667,7 @@ data_exporter<Conf, ExecPolicy>::load_snapshot(const std::string& filename,
       if (is_multi_rank()) {
         m_comm->get_total_num_offset(ptc_num, total, offset);
       }
-      read_ptc_snapshot(*ptr, it.first, snapfile, ptc_num, offset);
+      restore_pool(*ptr, it.first, ptc_num, offset);
     } else if (auto* ptr = dynamic_cast<photon_data_t*>(data)) {
       size_t ph_num;
       int rank = 0;
@@ -577,7 +682,7 @@ data_exporter<Conf, ExecPolicy>::load_snapshot(const std::string& filename,
       if (is_multi_rank()) {
         m_comm->get_total_num_offset(ph_num, total, offset);
       }
-      read_ptc_snapshot(*ptr, it.first, snapfile, ph_num, offset);
+      restore_pool(*ptr, it.first, ph_num, offset);
     } else if (auto* ptr = dynamic_cast<rng_states_t<exec_tag>*>(data)) {
       read(*ptr, it.first, snapfile, true);
     }
@@ -1001,11 +1106,10 @@ data_exporter<Conf, ExecPolicy>::write(momentum_space<Conf>& data,
   // ext_total.get_strides();
   index_t<Conf::dim + 1> idx_src(0);
   index_t<Conf::dim + 1> idx_dst(0);
-  // FIXME: This again assumes a uniform grid, which is no good in the long term
   if (is_multi_rank()) {
     for (int i = 0; i < Conf::dim + 1; i++) {
       if (i > 0)
-        idx_dst[i] = m_comm->domain_info().mpi_coord[i - 1] * ext[i];
+        idx_dst[i] = m_grid.offset[i - 1] / data.m_downsample;
       else
         idx_dst[i] = 0;
     }
@@ -1088,13 +1192,12 @@ data_exporter<Conf, ExecPolicy>::write(phase_space<Conf, N>& data,
 
   index_t<Conf::dim + N> idx_src(0);
   index_t<Conf::dim + N> idx_dst(0);
-  // FIXME: This again assumes a uniform grid, which is no good in the long term
   if (is_multi_rank()) {
     for (int i = 0; i < Conf::dim + N; i++) {
       if (i < N) {
         idx_dst[i] = 0;
       } else {
-        idx_dst[i] = m_comm->domain_info().mpi_coord[i - N] * ext[i];
+        idx_dst[i] = m_grid.offset[i - N] / data.m_downsample;
       }
     }
     // Logger::print_info_all("idx_dst is {}, {}, {}, {}; ext_total is {}, {},
@@ -1130,7 +1233,9 @@ data_exporter<Conf, ExecPolicy>::write(phase_space_vlasov<Conf, N>& data,
       ext_total[i] = data.m_num_bins[i];
       ext[i] = data.m_num_bins[i];
     } else {
-      ext_total[i] = m_global_ext[i - N];
+      ext_total[i] = m_grid.radial_cuts().empty()
+                         ? m_global_ext[i - N]
+                         : m_global_ext[i - N] * m_downsample;
       ext[i] = data.m_grid_ext[i - N] - 2 * m_grid.guard[i - N];
     }
   }
@@ -1142,13 +1247,12 @@ data_exporter<Conf, ExecPolicy>::write(phase_space_vlasov<Conf, N>& data,
     idx_src[i + N] = m_grid.guard[i];
   }
   index_t<Conf::dim + N> idx_dst{};
-  // FIXME: This again assumes a uniform grid, which is no good in the long term
   if (is_multi_rank()) {
     for (int i = 0; i < Conf::dim + N; i++) {
       if (i < N) {
         idx_dst[i] = 0;
       } else {
-        idx_dst[i] = m_comm->domain_info().mpi_coord[i - N] * ext[i];
+        idx_dst[i] = m_grid.offset[i - N];
       }
     }
     // Logger::print_info_all("idx_dst is {}, {}; ext_total is {}, {}", idx_dst[0],

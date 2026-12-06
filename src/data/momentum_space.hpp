@@ -41,6 +41,10 @@ class momentum_space : public data_t {
                  int num_bins[4], float lower[4], float upper[4],
                  bool log_scale = false, MemType memtype = default_mem_type)
       : m_grid(grid) {
+    if (grid.radial_frame_width &&
+        (downsample <= 0 || grid.N[0] % downsample || grid.N[1] % downsample))
+      throw std::invalid_argument(
+          "Weighted slabs must align with the diagnostic downsample");
     m_downsample = downsample;
     // m_num_bins = num_bins;
     auto g_ext = grid.extent_less();

@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "core/particle_migration.hpp"
 #include "particles_functions.h"
 #include "core/math.hpp"
 #include "core/typedefs_and_constants.h"
@@ -295,14 +296,7 @@ ptc_copy_to_comm_buffers(exec_tags::host, particles_base<BufferType>& ptc,
       int zone = zone_id + zone_offset;
       if (zone == 13) continue; // Zone 13 is center, no need for communication
       assign_ptc(buffers[zone_id][buf_nums[zone_id]], ptc.get_host_ptrs(), n);
-      int dz = (Conf::dim > 2 ? (zone / 9) - 1 : 0);
-      int dy = (Conf::dim > 1 ? (zone / 3) % 3 - 1 : 0);
-      int dx = zone % 3 - 1;
-      buffers[zone_id][buf_nums[zone_id]].cell =
-          idx.dec_z(dz * grid.reduced_dim(2))
-              .dec_y(dy * grid.reduced_dim(1))
-              .dec_x(dx * grid.reduced_dim(0))
-              .linear;
+      buffers[zone_id][buf_nums[zone_id]].cell = migrated_cell<Conf>(cell, grid, zone);
       ptc.cell[n] = empty_cell;
       buf_nums[zone_id] += 1;
     }

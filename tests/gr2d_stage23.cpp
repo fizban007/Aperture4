@@ -48,6 +48,12 @@ struct Layout {
 Layout
 partition(std::string layout, std::string problem, int nr, int nt, int sm,
           int rank, int ranks) {
+  if (layout != "uniform" && layout != "weighted" && layout != "split" &&
+      layout != "split_fixed" && layout != "split_control")
+    throw std::invalid_argument("unknown spatial/clock layout");
+  if (nr < 2 * pad || nt < 16 || sm < 0 || collar + sm + 3 > pad)
+    throw std::invalid_argument(
+        "mesh or filter stencil exceeds supported predictor strip");
   bool tor = problem == "torus",
        mixed = layout == "split" || layout == "split_fixed";
   const bool align = mixed || layout == "split_control";
@@ -664,6 +670,8 @@ write_disk(Coupling& c, const std::string& prefix) {
 void
 run(const std::string& layout, const std::string& problem, int nr, int nt,
     int steps, int sm, const std::string& prefix) {
+  if (steps < 1)
+    throw std::invalid_argument("positive macrostep count required");
   auto& env = sim_env(nullptr, nullptr, true);
   int rank, ranks;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);

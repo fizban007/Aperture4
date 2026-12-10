@@ -217,7 +217,7 @@ template <typename Conf, template <class> class ExecPolicy>
 void
 field_solver<Conf, ExecPolicy, coord_policy_spherical>::update_semi_implicit(
     double dt, double alpha, double beta, double time) {
-  iterate_predictor(dt);
+  iterate_predictor(dt, time);
 
   // apply damping boundary condition at outer boundary
   if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[1]) {
@@ -415,7 +415,7 @@ field_solver<Conf, ExecPolicy, coord_policy_spherical>::compute_dE_dt(
 template <typename Conf, template <class> class ExecPolicy>
 void
 field_solver<Conf, ExecPolicy, coord_policy_spherical>::iterate_predictor(
-    double dt) {
+    double dt, double time) {
   // The following implements the 2nd order predictor-corrector scheme, aka Heun
   // method, mirroring the GR Kerr-Schild iterative technique.
 
@@ -437,6 +437,8 @@ field_solver<Conf, ExecPolicy, coord_policy_spherical>::iterate_predictor(
 
   axis_boundary_b<Conf, ExecPolicy>(*m_tmpB, m_grid_sph);
   axis_boundary_e<Conf, ExecPolicy>(*m_tmpE, m_grid_sph);
+  // problem's surface BC on the predicted fields (2026-10-13; empty hook = old behaviour)
+  if (this->m_inner_bc) this->m_inner_bc(*m_tmpE, *m_tmpB, time);
 
   // Iterate EC several times
   for (int i = 0; i < 7; i++) {
@@ -460,6 +462,8 @@ field_solver<Conf, ExecPolicy, coord_policy_spherical>::iterate_predictor(
 
     axis_boundary_b<Conf, ExecPolicy>(*m_tmpB, m_grid_sph);
     axis_boundary_e<Conf, ExecPolicy>(*m_tmpE, m_grid_sph);
+    // problem's surface BC after every corrector pass (2026-10-13)
+    if (this->m_inner_bc) this->m_inner_bc(*m_tmpE, *m_tmpB, time);
   }
 
   this->E->copy_from(*m_tmpE);

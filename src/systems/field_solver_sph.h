@@ -63,7 +63,7 @@ class field_solver<Conf, ExecPolicy, coord_policy_spherical>
                      const vector_field<Conf>& J);
 
   // Iterative predictor-corrector
-  void iterate_predictor(double dt);
+  void iterate_predictor(double dt, double time = 0.0);
 
  protected:
   const grid_sph_t<Conf>& m_grid_sph;

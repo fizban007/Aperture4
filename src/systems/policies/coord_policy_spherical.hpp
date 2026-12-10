@@ -191,12 +191,16 @@ class coord_policy_spherical_base {
                     typename Conf::multi_array_t& tmp,
                     const vec_t<bool, Conf::dim * 2>& is_boundary,
                     int extend = 0) const {
+    int mode = filter_inner_mode();
     filter_field_component<ExecPolicy>(field.at(0), tmp, m_grid.m_Ae[0],
-                                       is_boundary, field.stagger(0), extend);
+                                       is_boundary, field.stagger(0), extend,
+                                       vec_t<bool, 2>{false, false}, mode);
     filter_field_component<ExecPolicy>(field.at(1), tmp, m_grid.m_Ae[1],
-                                       is_boundary, field.stagger(1), extend);
+                                       is_boundary, field.stagger(1), extend,
+                                       vec_t<bool, 2>{false, false}, mode);
     filter_field_component<ExecPolicy>(field.at(2), tmp, m_grid.m_Ae[2],
-                                       is_boundary, field.stagger(2), extend);
+                                       is_boundary, field.stagger(2), extend,
+                                       vec_t<bool, 2>{false, false}, mode);
   }
 
   template <typename ExecPolicy>
@@ -205,12 +209,29 @@ class coord_policy_spherical_base {
                     const vec_t<bool, Conf::dim * 2>& is_boundary,
                     int extend = 0) const {
     filter_field_component<ExecPolicy>(field.at(0), tmp, m_grid.m_dV,
-                                       is_boundary, field.stagger(), extend);
+                                       is_boundary, field.stagger(), extend,
+                                       vec_t<bool, 2>{false, false},
+                                       filter_inner_mode());
   }
 
  private:
   const grid_type& m_grid;
   Pusher<Conf> m_pusher;
+
+  // filter_inner_conductor (2026-10-29): the current filter keeps charge conservation at the inner (stellar)
+  // boundary — see filter_field_component in helpers/filter_field.hpp. Read on first use, so it also works for
+  // policies that override init() (coord_policy_spherical_gca). Default false = the filter as before.
+  mutable int m_filter_inner = -1;
+  int filter_inner_mode() const {
+    if (m_filter_inner < 0) {
+      bool on = false;
+      sim_env().params().get_value("filter_inner_conductor", on);
+      m_filter_inner = on ? 1 : 0;
+      Logger::print_info("filter_inner_conductor = {} (current filter at the inner boundary {})", on,
+                         on ? "keeps charge conservation" : "mirrors, as before");
+    }
+    return m_filter_inner;
+  }
 };
 
 template <typename Conf>

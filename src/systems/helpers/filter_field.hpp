@@ -187,6 +187,35 @@ struct field_filter_with_geom_factor<3> {
 //   }
 // };
 
+// 2D filter with explicit radial (dimension 0) weights (wm, w0, wp) for the cells at index -1, 0, +1, and the usual
+// 1/4, 1/2, 1/4 in theta (mirrored at a theta boundary as above). With (1/4, 1/2, 1/4) this is exactly
+// field_filter_with_geom_factor<2> (that stencil is the product of the two 1D 1-2-1 filters). Zero weights are
+// skipped, so a guard cell with zero weight is never read. Used by the inner-conductor mode (2026-10-29).
+template <typename Array, typename ConstArray>
+HD_INLINE typename Array::value_t
+theta_row_with_geom_factor(const typename Array::idx_t& idx, const Array& f,
+                           const ConstArray& factor,
+                           const vec_t<bool, 4>& is_boundary) {
+  auto ip = idx.inc_y(!is_boundary[3]);
+  auto im = idx.dec_y(!is_boundary[2]);
+  return 0.5f * f[idx] * factor[idx] + 0.25f * f[ip] * factor[ip] +
+         0.25f * f[im] * factor[im];
+}
+
+template <typename Array, typename ConstArray>
+HD_INLINE typename Array::value_t
+filter_rweights_with_geom_factor(const typename Array::idx_t& idx,
+                                 const Array& f, const ConstArray& factor,
+                                 const vec_t<bool, 4>& is_boundary,
+                                 typename Array::value_t wm,
+                                 typename Array::value_t w0,
+                                 typename Array::value_t wp) {
+  typename Array::value_t s = w0 * theta_row_with_geom_factor(idx, f, factor, is_boundary);
+  if (wm != 0.0f) s += wm * theta_row_with_geom_factor(idx.dec_x(), f, factor, is_boundary);
+  if (wp != 0.0f) s += wp * theta_row_with_geom_factor(idx.inc_x(), f, factor, is_boundary);
+  return s;
+}
+
 }  // namespace detail
 
 // When `extend` is positive, the filter also computes `extend` guard rings on
@@ -240,6 +269,16 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
   field.copy_from_on_stream(tmp);
 }
 
+// inner_mode (2026-10-29, key filter_inner_conductor, read by coord_policy_spherical): 0 = the filter as before.
+// 1 = at a physical lower boundary in dimension 0 (the stellar surface, a conductor), change the radial weights so
+// that filtering keeps discrete charge conservation, d(filtered Q)/dt = -div(filtered flux) with Q = rho dV and flux
+// = J A (this overload filters f * factor, i.e. those). Without it the mirrored stencil breaks Gauss's law on the
+// first nodes above the surface, one node per pass (wiki projects/twist-structure/replicate-2017.md, research journal
+// 2026-10-29). With g = guard[0] (stagger bit 0 = 1: the node r_min; 0: the face just above it):
+//   node quantities in r (Rho, J_theta, J_phi): index g (the surface node; the conductor sets its field)
+//     unfiltered in r; index g+1 uses (0, 3/4, 1/4) so that no weight comes from the surface node;
+//   centre quantities in r (J_r): index g (the flux between the surface node and g+1) unfiltered in r;
+//   everything else, and theta, unchanged. Only implemented for Dim == 2; other Dim ignore it.
 template <typename ExecPolicy, int Dim, typename value_t, typename Idx_t>
 void
 filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
@@ -247,9 +286,10 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
                        const multi_array<value_t, Dim, Idx_t>& geom_factor,
                        const vec_t<bool, 2 * Dim>& is_boundary,
                        stagger_t stagger, int extend = 0,
-                       vec_t<bool, 2> zero_y = {false, false}) {
+                       vec_t<bool, 2> zero_y = {false, false},
+                       int inner_mode = 0) {
   ExecPolicy::launch(
-      [is_boundary, stagger, extend, zero_y] LAMBDA(auto result, auto f, auto factor) {
+      [is_boundary, stagger, extend, zero_y, inner_mode] LAMBDA(auto result, auto f, auto factor) {
         auto& grid = ExecPolicy::grid();
         auto ext = grid.extent();
         // vec_t<int, Dim> offsets;
@@ -287,6 +327,21 @@ filter_field_component(multi_array<value_t, Dim, Idx_t>& field,
                 else
                   result[idx] = detail::field_filter_with_geom_factor<Dim>::apply(
                                     idx, f, factor, boundary_cell) / factor[idx];
+                if constexpr (Dim == 2) {
+                  if (inner_mode == 1 && is_boundary[0] &&
+                      pos[0] <= grid.guard[0] + 1) {
+                    value_t wm = 0.25f, w0 = 0.5f, wp = 0.25f;
+                    if (pos[0] == grid.guard[0]) {
+                      wm = 0.0f; w0 = 1.0f; wp = 0.0f;
+                    } else if (stagger[0]) {
+                      wm = 0.0f; w0 = 0.75f; wp = 0.25f;
+                    }
+                    vec_t<bool, 4> bc_theta = boundary_cell;
+                    result[idx] = detail::filter_rweights_with_geom_factor(
+                                      idx, f, factor, bc_theta, wm, w0, wp) /
+                                  factor[idx];
+                  }
+                }
               }
             });
         // result, f, factor);

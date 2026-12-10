@@ -19,12 +19,18 @@
 // #include "cxxopts.hpp"
 #include "framework/config.h"
 #include "framework/environment.h"
-#include "systems/boundary_condition.hpp"
+#include "systems/boundary_condition_gca.hpp"
 #include "systems/compute_moments.h"
 #include "systems/data_exporter.h"
+#include "systems/faux_pair_production.hpp"
+#include "systems/faux_pair_production_part.hpp"
+#include "systems/pulsed_pair_injection.hpp"  // 2026-12-01 rig R2 (code_changes/2026-12-01_pulsed-pair-injection), off by default
 #include "systems/field_solver_sph.h"
 #include "systems/gather_tracked_ptc.h"
 #include "systems/grid_sph.hpp"
+#include "systems/policies/coord_policy_spherical_gca.hpp"
+#include "systems/ptc_physics_policy_gravity_gca.hpp"  // gravity_gca (2026-10-29), 0 = off
+// #include "systems/policies/coord_policy_spherical_gca_new.hpp"
 #include "systems/policies/coord_policy_spherical.hpp"
 #include "systems/policies/coord_policy_spherical_sync_cooling.hpp"
 #include "systems/policies/exec_policy_dynamic.hpp"
@@ -32,7 +38,8 @@
 #include "systems/ptc_updater_impl.hpp"
 // #include "systems/radiation/IC_radiation_scheme.hpp"
 #include "systems/radiative_transfer_impl.hpp"
-#include "systems/resonant_scattering_scheme.hpp"
+#include "systems/resonant_scattering_scheme_gca.hpp"
+#include "systems/threshold_pair_scheme_gca.hpp"  // 2026-11-04: threshold pairs via radiative_transfer
 #include "utils/hdf_wrapper.h"
 #include "utils/logger.h"
 #include "utils/vec.hpp"
@@ -65,11 +72,16 @@ class ptc_physics_policy_gravity_r {
 
 template class ptc_updater<Config<2>, exec_policy_dynamic,
                           //  coord_policy_spherical_sync_cooling,
-                          coord_policy_spherical>;
+                          coord_policy_spherical_gca,
+                          ptc_physics_policy_gravity_gca>;  // 2026-10-29: gravity_gca (default 0 = no-op)
                            //ptc_physics_policy_gravity_r>;
 
 template class radiative_transfer<Config<2>, exec_policy_dynamic,
-                                  coord_policy_spherical, resonant_scattering_scheme>;
+                                  coord_policy_spherical_gca, resonant_scattering_scheme>;
+// 2026-11-04 (code_changes/2026-11-04_threshold-pairs-rt): Chen-style threshold pairs as a radiative_transfer
+// scheme, so photon_produced / pair_produced are written (rad_scheme = "threshold").
+template class radiative_transfer<Config<2>, exec_policy_dynamic,
+                                  coord_policy_spherical_gca, threshold_pair_scheme_gca>;
 
 }
 
@@ -92,22 +104,75 @@ main(int argc, char *argv[]) {
   auto pusher =
       env.register_system<ptc_updater<Conf, exec_policy_dynamic,
                                       // coord_policy_spherical_sync_cooling,
-                                      coord_policy_spherical>>(
+                                      coord_policy_spherical_gca,
+                                      ptc_physics_policy_gravity_gca>>(  // 2026-10-29
                                       //ptc_physics_policy_gravity_r>>(
           // coord_policy_spherical>>(
           grid, &comm);
   auto tracker =
       env.register_system<gather_tracked_ptc<Conf, exec_policy_dynamic>>(grid);
-  auto rad = env.register_system<radiative_transfer<
-      Conf, exec_policy_dynamic, coord_policy_spherical,
-      resonant_scattering_scheme>>( grid, &comm);
+  
+  // Conditionally register radiative transfer (cooling) system
+  bool include_cooling = true;
+  env.params().get_value("include_cooling", include_cooling);
+  // 2026-11-04 (code_changes/2026-11-04_threshold-pairs-rt): rad_scheme picks the radiative_transfer scheme.
+  // "resonant" (default) = resonant_scattering_scheme (cooling + photon pairs, as before); "threshold" =
+  // threshold_pair_scheme_gca (Chen 2017 gamma_thr pairs through photons, faux_part_* keys, no cooling).
+  // Both need include_cooling = true (it registers radiative_transfer).
+  std::string rad_scheme = "resonant";
+  env.params().get_value("rad_scheme", rad_scheme);
+  if (include_cooling && rad_scheme == "threshold") {
+    bool part_on = false;
+    env.params().get_value("faux_pairs_part", part_on);
+    if (part_on)
+      throw std::runtime_error("rad_scheme = \"threshold\" and faux_pairs_part = true would make pairs twice");
+    auto rad = env.register_system<radiative_transfer<
+        Conf, exec_policy_dynamic, coord_policy_spherical_gca,
+        threshold_pair_scheme_gca>>(grid, &comm);
+  } else if (include_cooling) {
+    if (rad_scheme != "resonant")
+      throw std::runtime_error("rad_scheme must be \"resonant\" or \"threshold\"");
+    auto rad = env.register_system<radiative_transfer<
+        Conf, exec_policy_dynamic, coord_policy_spherical_gca,
+        resonant_scattering_scheme>>(grid, &comm);
+  }
+
+  // Conditionally register faux pair production (no-rebuild toggle)
+  bool faux_pairs = false;
+  env.params().get_value("faux_pairs", faux_pairs);
+  if (faux_pairs) {
+    env.register_system<faux_pair_production<Conf, exec_policy_dynamic>>(
+        grid, &comm);
+  }
+
+  // Conditionally register the particle-triggered (prismatic-style) faux
+  // pair production. Independent toggle from the field-triggered version.
+  bool faux_pairs_part = false;
+  env.params().get_value("faux_pairs_part", faux_pairs_part);
+  if (faux_pairs_part) {
+    env.register_system<faux_pair_production_part<Conf, exec_policy_dynamic>>(
+        grid, &comm);
+  }
+  // 2026-12-01 (code_changes/2026-12-01_pulsed-pair-injection, Claude Deep Research rig R2): pulsed whole-line
+  // pair loading, a RIG to test whether a strongly intermittent discharge changes the long-term twist decay.
+  // Off by default (pulse_pairs = false): every existing config runs exactly as before.
+  bool pulse_pairs = false;
+  env.params().get_value("pulse_pairs", pulse_pairs);
+  if (pulse_pairs) {
+    env.register_system<pulsed_pair_injection<Conf, exec_policy_dynamic>>(
+        grid, &comm);
+  }
+  
   auto moments =
       env.register_system<compute_moments<Conf, exec_policy_dynamic>>(grid);
-  // auto rad = env.register_system<radiative_transfer<
-  //     Conf, exec_policy_dynamic, coord_policy_spherical,
-  //     IC_radiation_scheme>>( grid, &comm);
   auto bc = env.register_system<boundary_condition<Conf, exec_policy_dynamic>>(
       grid, &comm);
+  // Apply the surface field BC at every pass of the field solver's predictor-corrector, not only
+  // after the step (2026-10-13, wiki debugging/surface-twist-sink; revert:
+  // code_changes/2026-10-13_bc-in-predictor/revert.sh).
+  solver->set_inner_bc([bc](vector_field<Conf>& e, vector_field<Conf>& b, double t) mutable {
+    bc->apply_field_bc(e, b, t);
+  });
   auto exporter = env.register_system<data_exporter<Conf, exec_policy_dynamic>>(
       grid, &comm);
 
@@ -123,10 +188,14 @@ main(int argc, char *argv[]) {
   float twist_omega = 0.01;
   float qe = 1.0;
   int ppc = 20;
+  value_t m_twist_rmax_1 = 20.0;
+ value_t  m_twist_rmax_2 = 2.0;
   env.params().get_value("Bp", Bp);
   env.params().get_value("ppc", ppc);
   env.params().get_value("twist_omega", twist_omega);
   env.params().get_value("qe", qe);
+  env.params().get_value("twist_rmax_1", m_twist_rmax_1);
+  env.params().get_value("twist_rmax_2", m_twist_rmax_2);
   float kT = 1.0e-3;
   float rho0 = 1.0e4;
   env.params().get_value("kT", kT);
@@ -143,25 +212,55 @@ main(int argc, char *argv[]) {
     return Bp * sin(theta) / cube(r);
   });
 
-  // Fill the magnetosphere with pairs
-  ptc_injector_dynamic<Conf> injector(grid);
-  injector.inject_pairs(
-      [] LAMBDA(auto &pos, auto &grid, auto &ext) { return true;},
-      [ppc] LAMBDA(auto &pos, auto &grid, auto &ext) { return 2 * ppc; },
-      [kT] LAMBDA(auto &x_global, rand_state &state, PtcType type) {
-        return rng_maxwell_juttner_3d<value_t>(state, kT);
-        // return vec_t<value_t, 3>(0.0, 0.0, 0.0);
-      },
-      [rho0, qe, ppc] LAMBDA(auto &x_global, PtcType type) {
-        auto &grid = static_cast<const grid_sph_t<Conf> &>(
-            exec_policy_dynamic<Conf>::grid());
-        auto r = grid.radius(x_global[0]);
-        auto th = grid.theta(x_global[1]);
-        // This naturally gives rho ~ 1/r^3 dependence
-        return rho0 * math::sin(th) / qe / ppc;
-      });
-      // },
-      // flag_or(PtcFlag::ignore_radiation));
+  // Fill the magnetosphere with a cold neutral pair plasma OUTSIDE the twisted
+  // bundle only (r > fill_r_min), so the j-bundle / gap stays charge-starved.
+  // The fill makes the outer region opaque to the vacuum EM pulse the drive
+  // radiates (see wiki claude_report_sep22 §5a). Off by default: old configs
+  // (which still carry rho0/ppc) keep the vacuum start.
+  bool fill_magnetosphere = false;
+  env.params().get_value("fill_magnetosphere", fill_magnetosphere);
+  if (fill_magnetosphere) {
+    // Fill edge: fill_r_factor x the outermost twisted apex, unless fill_r_min > 0 is given.
+    float fill_r_factor = 1.2f;
+    float fill_r_min = -1.0f;
+    float fill_n_edge = -1.0f;
+    env.params().get_value("fill_r_factor", fill_r_factor);
+    env.params().get_value("fill_r_min", fill_r_min);
+    env.params().get_value("fill_n_edge", fill_n_edge);
+    float r_apex_max = (m_twist_rmax_1 > m_twist_rmax_2) ? (float)m_twist_rmax_1
+                                                         : (float)m_twist_rmax_2;
+    if (fill_r_min <= 0.0f) fill_r_min = fill_r_factor * r_apex_max;
+    // Measured (b9, dump 1): this fill gives n_e + n_p = 2 rho0 / r^3, isotropic,
+    // independent of ppc. fill_n_edge > 0 sets that total density at r = fill_r_min.
+    float rho0_fill = rho0;
+    if (fill_n_edge > 0.0f)
+      rho0_fill = 0.5f * fill_n_edge * fill_r_min * fill_r_min * fill_r_min;
+    Logger::print_info(
+        "Magnetosphere fill ON: r > {} (outermost twist apex {}), rho0 = {}, "
+        "n_e+n_p at edge = {}, ppc = {}",
+        fill_r_min, r_apex_max, rho0_fill,
+        2.0f * rho0_fill / (fill_r_min * fill_r_min * fill_r_min), ppc);
+
+    ptc_injector_dynamic<Conf> injector(grid);
+    injector.inject_pairs(
+        [fill_r_min] LAMBDA(auto &pos, auto &grid, auto &ext) {
+          return grid_sph_t<Conf>::radius(grid.coord(0, pos[0], false)) > fill_r_min;
+        },
+        [ppc] LAMBDA(auto &pos, auto &grid, auto &ext) { return 2 * ppc; },
+        [] LAMBDA(auto &x_global, rand_state &state, PtcType type) {
+          return vec_t<value_t, 3>(0.0, 0.0, 0.0);  // cold, at rest
+        },
+        [rho0_fill, qe, ppc] LAMBDA(auto &x_global, PtcType type) {
+          auto &grid = static_cast<const grid_sph_t<Conf> &>(
+              exec_policy_dynamic<Conf>::grid());
+          auto th = grid.theta(x_global[1]);
+          // fixed ppc per cell on the log-r grid gives rho ~ 1/r^3
+          return rho0_fill * math::sin(th) / qe / ppc;
+        },
+        flag_or(PtcFlag::ignore_radiation));
+  } else {
+    Logger::print_info("Magnetosphere fill OFF (vacuum start)");
+  }
 
   env.run();
   return 0;

@@ -103,12 +103,28 @@ radiative_transfer<Conf, ExecPolicy, CoordPolicy,
       "ph_number", domain_ext, MemType::host_only);
 }
 
+// 2026-11-09 (code_changes/2026-11-09_compression-switch): optional per-step host hook. A radiation scheme that has
+// begin_step(double time, double dt, uint32_t step) gets it called at the start of every update; schemes without it
+// are untouched (overload resolution picks the no-op).
+namespace rt_detail {
+template <typename P>
+auto
+call_begin_step(P& p, double time, double dt, uint32_t step, int)
+    -> decltype(p.begin_step(time, dt, step), void()) {
+  p.begin_step(time, dt, step);
+}
+template <typename P>
+void
+call_begin_step(P&, double, double, uint32_t, long) {}
+}  // namespace rt_detail
+
 template <class Conf, template <class> class ExecPolicy,
           template <class> class CoordPolicy,
           template <class> class RadiationPolicy>
 void
 radiative_transfer<Conf, ExecPolicy, CoordPolicy, RadiationPolicy>::update(
     double dt, uint32_t step) {
+  rt_detail::call_begin_step(*m_rad_policy, sim_env().get_time(), dt, step, 0);
   if (m_emit_photons) {
     emit_photons(dt);
     Logger::print_detail("Emitted photons!");

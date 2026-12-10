@@ -63,13 +63,22 @@ guard_slab(typename domain_comm<Conf, ExecPolicy>::component_ptrs fields,
       auto *field = fields.ptr[n / cells];
       auto pos = get_pos(idx_col_major_t<Conf::dim>(n % cells, slab), slab);
       using idx_t = typename Conf::idx_t;
+      // nvcc does not allow an extended __device__ lambda to capture a variable
+      // for the first time inside `if constexpr`, so take local copies here.
+      auto *w = wire;
+      const auto e = ext;
+      const auto s = src;
+      const auto d = dst;
+      const bool a = add;
+      (void)d;
+      (void)a;
       if constexpr (Op == slab_op::pack) {
-        wire[n] = field[idx_t(src + pos, ext).linear];
+        w[n] = field[idx_t(s + pos, e).linear];
       } else {
-        auto &out = field[idx_t(dst + pos, ext).linear];
-        auto value = (Op == slab_op::local ? field[idx_t(src + pos, ext).linear]
-                                           : wire[n]);
-        if (add)
+        auto &out = field[idx_t(d + pos, e).linear];
+        auto value = (Op == slab_op::local ? field[idx_t(s + pos, e).linear]
+                                           : w[n]);
+        if (a)
           out += value;
         else
           out = value;

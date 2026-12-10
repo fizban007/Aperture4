@@ -61,19 +61,23 @@ class ptc_updater : public system_t {
   void fill_multiplicity(int mult, value_t weight = 1.0, value_t dp = 0.0);
   void filter_current(int num_times, uint32_t step);
 
+  // Public only because nvcc does not allow an extended __device__ lambda in a
+  // private or protected member function. Called through push_particles().
+  template <bool CoarseOrbits>
+  void push_particles_impl(value_t dt, uint32_t step, size_t begin, size_t end);
+  // Only resident particles in the coarse interior own an endpoint. Sorting
+  // and MPI append/ownership changes are handled at macro boundaries.
+  // (Public for the same nvcc reason: a device lambda captures this type.)
+  struct orbit_endpoint {
+    uint32_t cell;
+    vec_t<value_t, 3> x, p;
+  };
+
  protected:
   typename domain_comm<Conf, ExecPolicy>::guard_fields deposited_fields(
       bool include_charge);
   void push_particles(value_t dt, uint32_t step, size_t begin, size_t end);
 
-  template <bool CoarseOrbits>
-  void push_particles_impl(value_t dt, uint32_t step, size_t begin, size_t end);
-  // Only resident particles in the coarse interior own an endpoint. Sorting
-  // and MPI append/ownership changes are handled at macro boundaries.
-  struct orbit_endpoint {
-    uint32_t cell;
-    vec_t<value_t, 3> x, p;
-  };
   buffer<orbit_endpoint> m_endpoints;
   size_t m_endpoint_slots = 0;
   int m_orbit_ratio = 1, m_orbit_face = 0;

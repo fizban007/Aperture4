@@ -56,6 +56,15 @@ class field_solver<Conf, ExecPolicy, coord_policy_spherical>
   void compute_e_update_explicit(vector_field<Conf>& E, const vector_field<Conf>& B,
                                  const vector_field<Conf>& J, double dt);
 
+  // Pure time-derivative computations (no in-place update)
+  void compute_dB_dt(vector_field<Conf>& dB_dt, const vector_field<Conf>& E);
+  void compute_dE_dt(vector_field<Conf>& dE_dt, vector_field<Conf>& curlB,
+                     const vector_field<Conf>& B,
+                     const vector_field<Conf>& J);
+
+  // Iterative predictor-corrector
+  void iterate_predictor(double dt);
+
  protected:
   const grid_sph_t<Conf>& m_grid_sph;
   const domain_comm<Conf, ExecPolicy>* m_comm = nullptr;
@@ -66,6 +75,11 @@ class field_solver<Conf, ExecPolicy, coord_policy_spherical>
   // These are temporary fields required for the implicit update
   std::unique_ptr<vector_field<Conf>> m_tmp_b1, m_tmp_b2, m_bnew;
   // nonown_ptr<vector_field<Conf>> m_tmp_b1, m_tmp_b2, m_bnew;
+
+  // Temporary fields for iterative predictor-corrector
+  std::unique_ptr<vector_field<Conf>> m_dB_dt, m_dE_dt;
+  std::unique_ptr<vector_field<Conf>> m_tmpB, m_tmpE;
+  std::unique_ptr<vector_field<Conf>> m_tmpdB_dt, m_tmpdE_dt;
 };
 
 // template <typename Conf>

@@ -53,6 +53,17 @@ static HD_INLINE T nonan(T val,T a, T epsilon = 1e-10) {// regularized_denominat
     return val;
 }
 
+// Stop on a fatal numerical error (NaN momentum or Lorentz factor). "trap;" is PTX, so it is used only in CUDA device
+// code; HIP device code and host builds use __builtin_trap() (2026-12-11 review of PR #22: the bare asm broke the CPU build).
+HD_INLINE void
+rcs_fatal_error() {
+#if defined(__CUDA_ARCH__)
+  asm("trap;");
+#else
+  __builtin_trap();
+#endif
+}
+
 template <typename Conf>
 struct resonant_scattering_scheme{
   using value_t = typename Conf::value_t;
@@ -154,6 +165,10 @@ struct resonant_scattering_scheme{
   vec_t<value_t, 2> m_cull_lower, m_cull_upper;
   ndptr<value_t, Conf::dim + 2> m_culled_flux;
   extent_t<Conf::dim + 2> m_ext_culled;
+  // Buffer guards (2026-12-11 review): capacities of the photon and particle buffers. A photon or pair that would
+  // land past the end is dropped instead of written out of bounds (set_num clamps the count, the write did not).
+  size_t ph_capacity = 0;
+  size_t ptc_capacity = 0;
   resonant_scattering_scheme(const grid_t<Conf> &grid) : m_grid(grid) {}
 
   void init() {
@@ -206,6 +221,14 @@ struct resonant_scattering_scheme{
     // This is total B field, i.e. B0 + Bdelta
     sim_env().get_data("B", B);
     sim_env().get_data("E", E);
+    {
+      nonown_ptr<photon_data_t> phd;
+      nonown_ptr<particle_data_t> ptcd;
+      sim_env().get_data("photons", phd);
+      sim_env().get_data("particles", ptcd);
+      ph_capacity = phd->size();
+      ptc_capacity = ptcd->size();
+    }
 #ifdef GPU_ENABLED
     m_B[0] = B->at(0).dev_ndptr_const();
     m_B[1] = B->at(1).dev_ndptr_const();
@@ -510,7 +533,7 @@ struct resonant_scattering_scheme{
       if (!std::isfinite(del_p_para)) {
         printf("del_p_para is nan, Eph is %e, nu is %e, mu is %e, Eph_inc is %e\n", Eph_D, nu, mu, Eph_inc);
         printf("gamma is %e, gamma_para is %e, beta_para is %e, b is %e, p_para is %e, r is %e, th is %e\n", gamma, gamma_para, beta_para, b, p_para, r, th);
-        asm("trap;");
+        rcs_fatal_error();
       }
 
         // Always produce a photon (we are assuming Nph is very close to 1)
@@ -524,7 +547,7 @@ struct resonant_scattering_scheme{
           if (!std::isfinite(new_E)) {
             printf("new_E is nan, p_para is %e, moment_mu is %e, B_mag is %e\n", p_para, moment_mu, B_mag);
             printf("gamma is %e, gamma_para is %e, beta_para is %e, b is %e, r is %e, th is %e\n", gamma, gamma_para, beta_para, b, r, th);
-            asm("trap;");
+            rcs_fatal_error();
           }
           ptc.E[tid] = new_E;
           if (Eph > 2.0f) {
@@ -559,7 +582,7 @@ struct resonant_scattering_scheme{
           if (!std::isfinite(new_E)) {
             printf("new_E is nan, p_para is %e, moment_mu is %e, B_mag is %e\n", p_para, moment_mu, B_mag);
             printf("gamma is %e, gamma_para is %e, beta_para is %e, b is %e, r is %e, th is %e\n", gamma, gamma_para, beta_para, b, r, th);
-            asm("trap;");
+            rcs_fatal_error();
           }
       ptc.E[tid] = new_E;
       deposit_photon = true;
@@ -569,6 +592,7 @@ struct resonant_scattering_scheme{
       // return 0;
       // Actually produce the photons
       size_t offset = ph_num + atomic_add(ph_pos, 1);
+      if (offset >= ph_capacity) return 0;  // photon buffer full: this photon is lost (the parent has recoiled)
       ph.x1[offset] = ptc.x1[tid];
       ph.x2[offset] = ptc.x2[tid];
       ph.x3[offset] = ptc.x3[tid];
@@ -778,6 +802,10 @@ struct resonant_scattering_scheme{
     if (convert) {
       // Actually produce the electron-positron pair
       size_t offset = ptc_num + atomic_add(ptc_pos, 2);
+      if (offset + 2 > ptc_capacity) {
+        ph.cell[tid] = empty_cell;  // particle buffer full: the photon is dropped without a pair
+        return 0;
+      }
       size_t offset_e = offset;
       size_t offset_p = offset + 1;
 

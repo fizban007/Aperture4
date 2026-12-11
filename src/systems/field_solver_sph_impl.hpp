@@ -22,6 +22,10 @@
 #include "core/ndsubset_dev.hpp"
 #include "field_solver_sph.h"
 #include "systems/helpers/finite_diff_helper.hpp"
+#include "utils/double_buffer.h"
+#include "utils/logger.h"
+#include <stdexcept>
+#include <string>
 
 namespace Aperture {
 
@@ -31,6 +35,138 @@ const int diff_order = 2;
 
 template <int Dim>
 using fd = finite_diff<Dim, diff_order>;
+
+template <typename Conf, template <class> class ExecPolicy>
+void
+compute_double_circ(vector_field<Conf>& result, const vector_field<Conf>& b,
+                    const grid_sph_t<Conf>& grid, typename Conf::value_t coef) {
+  if CONST_EXPR (Conf::dim == 2) {
+    // kernel_launch(
+    ExecPolicy<Conf>::launch(
+        [coef] LAMBDA(auto result, auto b, auto gp) {
+          auto& grid = ExecPolicy<Conf>::grid();
+          auto ext = grid.extent();
+          // for (auto n : grid_stride_range(0, ext.size())) {
+          ExecPolicy<Conf>::loop(
+              Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
+                // auto idx = typename Conf::idx_t(n, ext);
+                // auto pos = idx.get_pos();
+                auto pos = get_pos(idx, ext);
+                if (grid.is_in_bound(pos)) {
+                  auto idx_mx = idx.dec_x();
+                  auto idx_my = idx.dec_y();
+                  auto idx_px = idx.inc_x();
+                  auto idx_py = idx.inc_y();
+                  auto idx_pymx = idx.inc_y().dec_x();
+                  auto idx_pxmy = idx.inc_x().dec_y();
+                  result[0][idx] =
+                      coef *
+                      (gp.le[2][idx_py] *
+                           fd<Conf::dim>::circ2(b, gp.lb, idx_pymx, idx, idx_py,
+                                                idx_py) /
+                           gp.Ae[2][idx_py] -
+                       gp.le[2][idx] *
+                           fd<Conf::dim>::circ2(b, gp.lb, idx_mx, idx_my, idx,
+                                                idx) /
+                           gp.Ae[2][idx]) /
+                      gp.Ab[0][idx];
+
+                  result[1][idx] =
+                      coef *
+                      (gp.le[2][idx] *
+                           fd<Conf::dim>::circ2(b, gp.lb, idx_mx, idx_my, idx,
+                                                idx) /
+                           gp.Ae[2][idx] -
+                       gp.le[2][idx_px] *
+                           fd<Conf::dim>::circ2(b, gp.lb, idx, idx_pxmy, idx_px,
+                                                idx_px) /
+                           gp.Ae[2][idx_px]) /
+                      gp.Ab[1][idx];
+                  // Take care of axis boundary
+                  Scalar theta = grid.template coord<1>(pos[1], true);
+                  if (abs(theta) < 0.1 * grid.delta[1]) {
+                    result[1][idx] = 0.0f;
+                  }
+
+                  result[2][idx] =
+                      coef *
+                      (gp.le[0][idx] *
+                           fd<Conf::dim>::circ0(b, gp.lb, idx_my, idx) /
+                           gp.Ae[0][idx_py] -
+                       gp.le[0][idx_py] *
+                           fd<Conf::dim>::circ0(b, gp.lb, idx, idx_py) /
+                           gp.Ae[0][idx] +
+                       gp.le[1][idx_px] *
+                           fd<Conf::dim>::circ1(b, gp.lb, idx, idx_px) /
+                           gp.Ae[1][idx_px] -
+                       gp.le[1][idx] *
+                           fd<Conf::dim>::circ1(b, gp.lb, idx_mx, idx) /
+                           gp.Ae[1][idx]) /
+                      gp.Ab[2][idx];
+                }
+              });
+        },
+        result, b, grid.get_grid_ptrs());
+    ExecPolicy<Conf>::sync();
+  }
+}
+
+template <typename Conf, template <class> class ExecPolicy>
+void
+compute_implicit_rhs(vector_field<Conf>& result, const vector_field<Conf>& e,
+                     const vector_field<Conf>& j, const grid_sph_t<Conf>& grid,
+                     typename Conf::value_t alpha, typename Conf::value_t beta,
+                     typename Conf::value_t dt) {
+  if constexpr (Conf::dim == 2) {
+    auto ext = grid.extent();
+    // kernel_launch(
+    ExecPolicy<Conf>::launch(
+        [alpha, beta, dt, ext] LAMBDA(auto result, auto e, auto j, auto gp) {
+          auto& grid = ExecPolicy<Conf>::grid();
+          // gp is short for grid_ptrs
+          // for (auto n : grid_stride_range(0, ext.size())) {
+          ExecPolicy<Conf>::loop(
+              Conf::begin(ext), Conf::end(ext), [&] LAMBDA(auto idx) {
+                // auto idx = result[0].idx_at(n, ext);
+                auto pos = get_pos(idx, ext);
+                if (grid.is_in_bound(pos)) {
+                  auto idx_py = idx.inc_y();
+                  result[0][idx] +=
+                      -dt *
+                      (fd<Conf::dim>::circ0(e, gp.le, idx, idx_py) -
+                       dt * beta *
+                           fd<Conf::dim>::circ0(j, gp.le, idx, idx_py)) /
+                      gp.Ab[0][idx];
+
+                  auto idx_px = idx.inc_x();
+                  result[1][idx] +=
+                      -dt *
+                      (fd<Conf::dim>::circ1(e, gp.le, idx, idx_px) -
+                       dt * beta *
+                           fd<Conf::dim>::circ1(j, gp.le, idx, idx_px)) /
+                      gp.Ab[1][idx];
+
+                  // Take care of axis boundary
+                  Scalar theta = grid.template coord<1>(pos[1], true);
+                  if (math::abs(theta) < 0.1 * grid.delta[1]) {
+                    result[1][idx] = 0.0f;
+                  }
+
+                  result[2][idx] +=
+                      -dt *
+                      (fd<Conf::dim>::circ2(e, gp.le, idx, idx, idx_px,
+                                            idx_py) -
+                       dt * beta *
+                           fd<Conf::dim>::circ2(j, gp.le, idx, idx, idx_px,
+                                                idx_py)) /
+                      gp.Ab[2][idx];
+                }
+              });
+        },
+        result, e, j, grid.get_grid_ptrs());
+    ExecPolicy<Conf>::sync();
+  }
+}
 
 template <typename Conf, template <class> class ExecPolicy>
 void
@@ -156,21 +292,45 @@ field_solver<Conf, ExecPolicy, coord_policy_spherical>::init() {
   sim_env().params().get_value("damping_length", m_damping_length);
   sim_env().params().get_value("damping_coef", m_damping_coef);
 
+  // sph_solver picks the update used when use_implicit = true:
+  //   "semi_implicit" (default): the double-curl semi-implicit scheme (alpha, beta); can step past the CFL limit.
+  //   "predictor_corrector": iterative Heun predictor-corrector (iterate_predictor), 7 corrector passes, which
+  //   converge only for beta dt |curl curl| below about 1 (i.e. near the CFL limit); calls the problem's
+  //   set_inner_bc hook at every pass.
+  std::string sph_solver = "semi_implicit";
+  sim_env().params().get_value("sph_solver", sph_solver);
+  if (sph_solver == "predictor_corrector") {
+    m_predictor_corrector = true;
+  } else if (sph_solver != "semi_implicit") {
+    throw std::runtime_error("sph_solver must be \"semi_implicit\" or \"predictor_corrector\"");
+  }
+  if (this->m_use_implicit)
+    Logger::print_info("Spherical field solver: implicit update = {}", sph_solver);
+
   auto type = ExecPolicy<Conf>::data_mem_type();
+  // Time derivatives: used by the explicit update and the predictor-corrector
   m_dB_dt = std::make_unique<vector_field<Conf>>(
       this->m_grid, field_type::face_centered, type);
   m_dE_dt = std::make_unique<vector_field<Conf>>(
       this->m_grid, field_type::edge_centered, type);
 
-  m_tmpB = std::make_unique<vector_field<Conf>>(
-      this->m_grid, field_type::face_centered, type);
-  m_tmpE = std::make_unique<vector_field<Conf>>(
-      this->m_grid, field_type::edge_centered, type);
-
-  m_tmpdB_dt = std::make_unique<vector_field<Conf>>(
-      this->m_grid, field_type::face_centered, type);
-  m_tmpdE_dt = std::make_unique<vector_field<Conf>>(
-      this->m_grid, field_type::edge_centered, type);
+  if (this->m_use_implicit && m_predictor_corrector) {
+    m_tmpB = std::make_unique<vector_field<Conf>>(
+        this->m_grid, field_type::face_centered, type);
+    m_tmpE = std::make_unique<vector_field<Conf>>(
+        this->m_grid, field_type::edge_centered, type);
+    m_tmpdB_dt = std::make_unique<vector_field<Conf>>(
+        this->m_grid, field_type::face_centered, type);
+    m_tmpdE_dt = std::make_unique<vector_field<Conf>>(
+        this->m_grid, field_type::edge_centered, type);
+  } else if (this->m_use_implicit) {
+    m_tmp_b1 = std::make_unique<vector_field<Conf>>(
+        this->m_grid, field_type::face_centered, type);
+    m_tmp_b2 = std::make_unique<vector_field<Conf>>(
+        this->m_grid, field_type::face_centered, type);
+    m_bnew = std::make_unique<vector_field<Conf>>(
+        this->m_grid, field_type::face_centered, type);
+  }
 }
 
 template <typename Conf, template <class> class ExecPolicy>
@@ -180,6 +340,10 @@ field_solver<Conf, ExecPolicy,
   auto type = ExecPolicy<Conf>::data_mem_type();
 
   field_solver_base<Conf>::register_data_components_impl(type);
+  // curl B (edge-centered), written by compute_dE_dt; output and readable by other systems through "curlB".
+  // Registered here, not in field_solver_base, so other solvers do not carry an all-zero field.
+  curlB = sim_env().register_data<vector_field<Conf>>(
+      "curlB", this->m_grid, field_type::edge_centered, type);
 
   // compute_EB_sqr() is a no-op for this solver, so E_sqr / B_sqr would be
   // written as all-zero fields.  Keep them out of the output instead.
@@ -215,9 +379,73 @@ field_solver<Conf, ExecPolicy, coord_policy_spherical>::update_explicit(
 
 template <typename Conf, template <class> class ExecPolicy>
 void
+field_solver<Conf, ExecPolicy, coord_policy_spherical>::update_double_curl(
+    double dt, double alpha, double beta) {
+  // The double-curl semi-implicit update (the develop version of update_semi_implicit, kept as the default)
+  // set m_tmp_b1 to B
+  m_tmp_b1->copy_from(*(this->B));
+
+  // Assemble the RHS
+  compute_double_circ<Conf, ExecPolicy>(*m_tmp_b2, *m_tmp_b1, m_grid_sph,
+                                        -alpha * beta * dt * dt);
+  m_tmp_b1->add_by(*m_tmp_b2);
+
+  // Send guard cells for m_tmp_b1
+  if (this->m_comm != nullptr) this->m_comm->send_guard_cells(*m_tmp_b1);
+
+  compute_implicit_rhs<Conf, ExecPolicy>(*m_tmp_b1, *(this->E), *(this->J),
+                                         m_grid_sph, alpha, beta, dt);
+  axis_boundary_b<Conf, ExecPolicy>(*m_tmp_b1, m_grid_sph);
+  // m_tmp_b1->add_by(*(this->B0), -1.0);
+
+  // Since we need to iterate, define a double buffer to switch quickly between
+  // operand and result.
+  m_bnew->copy_from(*m_tmp_b1);
+  // m_tmp_b1->add_by(*(this->B0), -1.0);
+  auto buf = make_double_buffer(*m_tmp_b1, *m_tmp_b2);
+  for (int i = 0; i < 5; i++) {
+    // Double curl of main -> alt
+    compute_double_circ<Conf, ExecPolicy>(buf.alt(), buf.main(), m_grid_sph,
+                                          -beta * beta * dt * dt);
+
+    if (this->m_comm != nullptr) this->m_comm->send_guard_cells(buf.alt());
+    axis_boundary_b<Conf, ExecPolicy>(buf.alt(), m_grid_sph);
+    this->m_bnew->add_by(buf.alt());
+
+    buf.swap();
+  }
+  // Communicate B new
+  if (this->m_comm != nullptr) this->m_comm->send_guard_cells(*m_bnew);
+
+  // m_bnew now holds B^{n+1}
+  // add_alpha_beta_cu(buffer.main(), *(this->B), *(this->m_bnew), alpha, beta);
+  select(typename ExecPolicy<Conf>::exec_tag{}, buf.main()[0]) =
+      alpha * this->B->at(0) + beta * m_bnew->at(0);
+  select(typename ExecPolicy<Conf>::exec_tag{}, buf.main()[1]) =
+      alpha * this->B->at(1) + beta * m_bnew->at(1);
+  select(typename ExecPolicy<Conf>::exec_tag{}, buf.main()[2]) =
+      alpha * this->B->at(2) + beta * m_bnew->at(2);
+
+  // buf.main() now holds alpha*B^n + beta*B^{n+1}. Compute E explicitly from
+  // this
+  compute_e_update_explicit(*(this->E), buf.main(), *(this->J), dt);
+  axis_boundary_e<Conf, ExecPolicy>(*(this->E), m_grid_sph);
+
+  // Communicate E
+  if (this->m_comm != nullptr) this->m_comm->send_guard_cells(*(this->E));
+
+  // this->B->copy_from(*m_bnew);
+  this->B->copy_from(buf.main());
+}
+
+template <typename Conf, template <class> class ExecPolicy>
+void
 field_solver<Conf, ExecPolicy, coord_policy_spherical>::update_semi_implicit(
     double dt, double alpha, double beta, double time) {
-  iterate_predictor(dt, time);
+  if (m_predictor_corrector)
+    iterate_predictor(dt, time);
+  else
+    update_double_curl(dt, alpha, beta);
 
   // apply damping boundary condition at outer boundary
   if (this->m_comm == nullptr || this->m_comm->domain_info().is_boundary[1]) {
@@ -421,7 +649,7 @@ field_solver<Conf, ExecPolicy, coord_policy_spherical>::iterate_predictor(
 
   // Compute the RHS at the current time step n
   compute_dB_dt(*m_dB_dt, *(this->E));
-  compute_dE_dt(*m_dE_dt, *(this->curlB), *(this->B), *(this->J));
+  compute_dE_dt(*m_dE_dt, *curlB, *(this->B), *(this->J));
 
   // Construct the Euler estimate for the next time step n+1
   m_tmpB->copy_from(*(this->B));
@@ -444,7 +672,7 @@ field_solver<Conf, ExecPolicy, coord_policy_spherical>::iterate_predictor(
   for (int i = 0; i < 7; i++) {
     // Compute the RHS using new values at n+1
     compute_dB_dt(*m_tmpdB_dt, *m_tmpE);
-    compute_dE_dt(*m_tmpdE_dt, *(this->curlB), *m_tmpB, *(this->J));
+    compute_dE_dt(*m_tmpdE_dt, *curlB, *m_tmpB, *(this->J));
 
     // Set new B and E at n+1
     m_tmpB->copy_from(*(this->B));
@@ -490,7 +718,7 @@ field_solver<Conf, ExecPolicy, coord_policy_spherical>::
                               const vector_field<Conf>& J, double dt) {
   if constexpr (Conf::dim == 2) {
     // Reuse compute_dE_dt and then add in place
-    compute_dE_dt(*m_dE_dt, *(this->curlB), B, J);
+    compute_dE_dt(*m_dE_dt, *curlB, B, J);
     E.add_by(*m_dE_dt, dt);
   }
 }

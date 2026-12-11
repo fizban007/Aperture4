@@ -62,8 +62,10 @@ class field_solver<Conf, ExecPolicy, coord_policy_spherical>
                      const vector_field<Conf>& B,
                      const vector_field<Conf>& J);
 
-  // Iterative predictor-corrector
+  // Iterative predictor-corrector (sph_solver = "predictor_corrector")
   void iterate_predictor(double dt, double time = 0.0);
+  // Double-curl semi-implicit update (sph_solver = "semi_implicit", the default)
+  void update_double_curl(double dt, double alpha, double beta);
 
  protected:
   const grid_sph_t<Conf>& m_grid_sph;
@@ -71,6 +73,10 @@ class field_solver<Conf, ExecPolicy, coord_policy_spherical>
 
   int m_damping_length = 64;
   value_t m_damping_coef = 0.003;
+  bool m_predictor_corrector = false;  // sph_solver key, see init()
+
+  // curl B, written by compute_dE_dt (registered as "curlB" by this solver only)
+  nonown_ptr<vector_field<Conf>> curlB;
 
   // These are temporary fields required for the implicit update
   std::unique_ptr<vector_field<Conf>> m_tmp_b1, m_tmp_b2, m_bnew;

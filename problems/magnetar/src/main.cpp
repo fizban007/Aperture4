@@ -23,7 +23,6 @@
 #include "systems/compute_moments.h"
 #include "systems/data_exporter.h"
 #include "systems/faux_pair_production.hpp"
-#include "systems/faux_pair_production_part.hpp"
 #include "systems/pulsed_pair_injection.hpp"  // 2026-12-01 rig R2 (code_changes/2026-12-01_pulsed-pair-injection), off by default
 #include "systems/field_solver_sph.h"
 #include "systems/gather_tracked_ptc.h"
@@ -94,6 +93,12 @@ main(int argc, char *argv[]) {
   using value_t = typename Conf::value_t;
   auto &env = sim_environment::instance(&argc, &argv);
 
+  // The magnetar runs use the predictor-corrector spherical field solver (it applies the surface BC at every
+  // corrector pass through set_inner_bc below). The library default is the double-curl semi-implicit solver, so
+  // set the magnetar default here; a config can still choose sph_solver = "semi_implicit".
+  if (!env.params().has("sph_solver"))
+    env.params().add("sph_solver", std::string("predictor_corrector"));
+
   domain_comm<Conf, exec_policy_dynamic> comm;
   grid_sph_t<Conf> grid(comm);
   // auto &grid = *(env.register_system<grid_t<Conf>>(comm));
@@ -122,10 +127,6 @@ main(int argc, char *argv[]) {
   std::string rad_scheme = "resonant";
   env.params().get_value("rad_scheme", rad_scheme);
   if (include_cooling && rad_scheme == "threshold") {
-    bool part_on = false;
-    env.params().get_value("faux_pairs_part", part_on);
-    if (part_on)
-      throw std::runtime_error("rad_scheme = \"threshold\" and faux_pairs_part = true would make pairs twice");
     auto rad = env.register_system<radiative_transfer<
         Conf, exec_policy_dynamic, coord_policy_spherical_gca,
         threshold_pair_scheme_gca>>(grid, &comm);
@@ -145,14 +146,12 @@ main(int argc, char *argv[]) {
         grid, &comm);
   }
 
-  // Conditionally register the particle-triggered (prismatic-style) faux
-  // pair production. Independent toggle from the field-triggered version.
+  // The particle-triggered faux pair system (faux_pairs_part) was removed on 2026-12-11; its physics lives on as
+  // rad_scheme = "threshold" (threshold_pair_scheme_gca, same faux_part_* keys). Refuse old configs that ask for it.
   bool faux_pairs_part = false;
   env.params().get_value("faux_pairs_part", faux_pairs_part);
-  if (faux_pairs_part) {
-    env.register_system<faux_pair_production_part<Conf, exec_policy_dynamic>>(
-        grid, &comm);
-  }
+  if (faux_pairs_part)
+    throw std::runtime_error("faux_pairs_part was removed; use rad_scheme = \"threshold\" (same faux_part_* keys)");
   // 2026-12-01 (code_changes/2026-12-01_pulsed-pair-injection, Claude Deep Research rig R2): pulsed whole-line
   // pair loading, a RIG to test whether a strongly intermittent discharge changes the long-term twist decay.
   // Off by default (pulse_pairs = false): every existing config runs exactly as before.

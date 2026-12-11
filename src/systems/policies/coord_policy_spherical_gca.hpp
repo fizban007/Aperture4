@@ -126,11 +126,19 @@ class coord_policy_spherical_gca : public coord_policy_spherical<Conf> {
     B_iter /= B_mag_iter;
     context.new_x = context.x;
 
-    // Iterate several times to get the updated position
+    // b and v_E at the start position, converted to Cartesian once with the basis AT THE START. (Before the
+    // 2026-12-11 review of PR #22 they were converted inside move_ptc_gca with the basis at the iterated position,
+    // which made the position update first order.)
+    using grid_type = grid_sph_t<Conf>;
+    const vec_t<value_t, 3> x_orig_cart = grid_type::coord_to_cart(x_global);
+    vec_t<value_t, 3> b_cart = b, vE_cart = vE;
+    grid_type::vec_to_cart(b_cart, x_global);
+    grid_type::vec_to_cart(vE_cart, x_global);
+
+    // Iterate several times to get the updated position (trapezoid in time: start values + values at the iterate)
     constexpr int n_iter = 5;
     for (int i = 0; i < n_iter; i++) {
-      // TODO: dx is not correct. Need to transform to Cartesian, evaluate, then transform back?
-      move_ptc_gca(grid, x_global, x_iter, b, B_iter, vE, vE_iter,
+      move_ptc_gca(x_orig_cart, x_iter, b_cart, B_iter, vE_cart, vE_iter,
                    Gamma_new, context.gamma, u_par_new, dt);
       // printf("x_iter is (%f, %f, %f)\n", x_iter[0], x_iter[1], x_iter[2]);
 
@@ -171,29 +179,25 @@ class coord_policy_spherical_gca : public coord_policy_spherical<Conf> {
     context.p[1] = mu;
   }
 
-  HD_INLINE void move_ptc_gca(const Grid<Conf::dim, value_t>& grid,
-                              const vec_t<value_t, 3>& x_orig,
+  // One trapezoid step in Cartesian coordinates. b_orig_cart and vE_orig_cart are the start values, already in
+  // Cartesian components; b_iter and vE_iter (spherical components) were evaluated at x_global, the current iterate,
+  // so they are converted with the basis there. On return x_global holds the new iterate.
+  HD_INLINE void move_ptc_gca(const vec_t<value_t, 3>& x_orig_cart,
                               vec_t<value_t, 3>& x_global,
-                              vec_t<value_t, 3> b,
+                              const vec_t<value_t, 3>& b_orig_cart,
                               vec_t<value_t, 3> b_iter,
-                              vec_t<value_t, 3> vE,
+                              const vec_t<value_t, 3>& vE_orig_cart,
                               vec_t<value_t, 3> vE_iter,
                               value_t gamma, value_t gamma_iter,
                               value_t u_par, value_t dt) const {
     using grid_type = grid_sph_t<Conf>;
-    // Transform the momentum vector to cartesian at the current location
-    vec_t<value_t, 3> x_global_cart = grid_type::coord_to_cart(x_global);
-    vec_t<value_t, 3> x_orig_cart = grid_type::coord_to_cart(x_orig);
-
-    // Transform the b vector to cartesian at the current location
-    grid_type::vec_to_cart(b, x_global);
     grid_type::vec_to_cart(b_iter, x_global);
-    grid_type::vec_to_cart(vE, x_global);
     grid_type::vec_to_cart(vE_iter, x_global);
 
     // Move in Cartesian coordinates
-    x_global_cart = x_orig_cart + 0.5f * dt * u_par * (b / gamma + b_iter / gamma_iter) +
-                    0.5f * dt * (vE + vE_iter);
+    vec_t<value_t, 3> x_global_cart =
+        x_orig_cart + 0.5f * dt * u_par * (b_orig_cart / gamma + b_iter / gamma_iter) +
+        0.5f * dt * (vE_orig_cart + vE_iter);
 
     // Compute the new spherical location
     x_global = grid_type::coord_from_cart(x_global_cart);

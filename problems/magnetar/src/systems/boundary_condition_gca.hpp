@@ -80,6 +80,11 @@ class boundary_condition : public system_t {
 
     sim_env().params().get_value("atm_time", m_atm_time);
     
+    // ramp_time (the key of the previous boundary_condition.hpp) still sets both ramps; ramp_up_time and
+    // ramp_down_time, when given, override it (2026-12-11 review of PR #22).
+    value_t ramp_time = -1.0;
+    sim_env().params().get_value("ramp_time", ramp_time);
+    if (ramp_time > 0.0) ramp_up_time = ramp_down_time = ramp_time;
     sim_env().params().get_value("ramp_down_time", ramp_down_time);
     sim_env().params().get_value("ramp_up_time", ramp_up_time);
     sim_env().params().get_value("twist_omega", m_twist_omega);
@@ -467,9 +472,10 @@ class boundary_condition : public system_t {
     value_t taper = m_twist_taper;
     value_t atm_flux = m_inj_atm_flux;  // atmosphere injection (see init), 0 = off
     value_t dt_run = m_dt_run;
+    size_t ptc_capacity = ptc->size();  // buffer guard (2026-12-11 review): no write past the particle buffer
 
     ExecPolicy<Conf>::launch(
-        [ext, qe, tracked_fraction, track_rank, min_E, inject_weight, inject_N, atm_flux, dt_run,
+        [ext, qe, ptc_capacity, tracked_fraction, track_rank, min_E, inject_weight, inject_N, atm_flux, dt_run,
          inject_gamma, inj_kT, w_cap, twist_th1, twist_th2, eb_rel_thr, max_mult,
          rho_e, rho_p, rho_i, has_rho_i, inj_ions, domain_only, sclf, sclf_frac, sclf_floor, cap_omega, Bp, omega, prof,
          taper] LAMBDA(
@@ -572,7 +578,8 @@ class boundary_condition : public system_t {
                    value_t w_demanded = math::abs(E_surface) / qe * inject_weight / inject_N;  
                    // w_cap computed host-side (captured) 
                    value_t w = atm ? w_atm : (sclf ? min(w_sclf, w_cap_cell) : min(w_demanded, w_cap));
-                   size_t ptc_offset = atomic_add(&ptc_pos[0], 2);                                                                                                                                                     
+                   size_t ptc_offset = atomic_add(&ptc_pos[0], 2);
+                   if (ptc_offset + 2 > ptc_capacity) return;  // particle buffer full (set_num clamps the count)                                                                                                                                                     
                    if (ptc.cell[ptc_offset] != empty_cell) return;                                                                                                                                                     
                                                                                                                                                                                                                        
                    float u = rng.template uniform<float>();                                                                                                                                                            
@@ -644,7 +651,9 @@ class boundary_condition : public system_t {
  private:
   const grid_sph_t<Conf>& m_grid;
   const domain_comm<Conf, ExecPolicy>* m_comm = nullptr;
-  value_t m_twist_omega = 0.0;
+  // Defaults match main.cpp (twist_omega 0.01, Bp 100), so a config without these keys gets the same drive and a
+  // nonzero injection cap w_cap (2026-12-11 review of PR #22: both were 0 here).
+  value_t m_twist_omega = 0.01;
   value_t m_atm_time = 5.0;
   value_t m_twist_time = 20.0;
   value_t m_twist_rmax_1 = 3.0;
@@ -656,7 +665,7 @@ class boundary_condition : public system_t {
   value_t m_inject_weight = 0.1;
   value_t m_inject_gamma = 1.0;
   value_t m_kT = 0.0;
-  value_t m_Bp = 0.0;
+  value_t m_Bp = 100.0;
   value_t m_tracked_fraction = 0.1;
   value_t m_min_surface_E = 0.01;
   uint64_t m_track_rank = 0;

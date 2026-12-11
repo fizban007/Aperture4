@@ -42,7 +42,9 @@ class ptc_physics_policy_gravity_gca {
                             const vec_t<IntT, Conf::dim>& pos,
                             value_t dt) const {
     if (m_g == 0.0f) return;
-    value_t r = grid_sph_t<Conf>::radius(grid.coord(0, pos[0], context.x[0]));
+    // Called after the push: pos is the NEW cell, so pair it with the new fractional position new_x (2026-12-11
+    // review of PR #22: context.x is the old one, which put r off by up to a cell).
+    value_t r = grid_sph_t<Conf>::radius(grid.coord(0, pos[0], context.new_x[0]));
     value_t Bm = math::sqrt(context.B[0] * context.B[0] + context.B[1] * context.B[1] +
                             context.B[2] * context.B[2]);
     if (!(Bm > 0.0f)) return;

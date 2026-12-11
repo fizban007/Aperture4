@@ -138,9 +138,17 @@ class faux_pair_production : public system_t {
           h ^= h >> 15;
           return ((float)h / 4294967295.0f < p) ? 2 * N : 0;
         },
-        [T] LAMBDA(auto &x_global, rand_state &state, PtcType type) {     // stationary
-          return rng_maxwell_juttner_3d<value_t>( state, T);
-          // return vec_t<value_t, 3>(0.0f, 0.0f, 0.0f);
+        [T] LAMBDA(auto &x_global, rand_state &state, PtcType type) {
+          // GCA particles: p1 = u_par, p2 = mu (magnetic moment), p3 unused. A 3D Maxwell-Juttner vector put a random,
+          // possibly negative number into mu, and Gamma = sqrt(1 + u^2 + 2 mu k B) went NaN near the surface (2026-12-11
+          // review of PR #22; the same failure pulsed_pair_injection.hpp fixed on 2026-12-01). Draw u_par only, a
+          // Gaussian of width sqrt(T) (Box-Muller, as pulsed_pair_injection), with mu = 0.
+          if (T <= value_t(0)) return vec_t<value_t, 3>(0.0f, 0.0f, 0.0f);
+          value_t u1 = rng_uniform<value_t>(state);
+          value_t u2 = rng_uniform<value_t>(state);
+          if (u1 < value_t(1e-12)) u1 = value_t(1e-12);
+          value_t upar = math::sqrt(T) * math::sqrt(value_t(-2) * math::log(u1)) * math::cos(value_t(2.0 * M_PI) * u2);
+          return vec_t<value_t, 3>(upar, 0.0f, 0.0f);
         },
         [E_ptrs, B_ptrs, w] LAMBDA(auto &x_global, PtcType type) -> value_t {  // weight ∝ |E·B|/B² (gap-proportional)
           auto& grid = ExecPolicy<Conf>::grid();

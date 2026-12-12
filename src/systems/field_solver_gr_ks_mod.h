@@ -76,15 +76,29 @@ class field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>
   void aux_boundary_condition_H(vector_field<Conf>& auxH);
 
   // void horizon_boundary(vector_field<Conf>& D, vector_field<Conf>& B);
- private:
+  // Public only because nvcc does not allow an extended __device__ lambda in a
+  // private or protected member function.
   void iterate_subcycled(double dt);
+
+  // Public only because nvcc does not allow a private or protected nested type
+  // in the template arguments of a __global__ kernel.
+  struct edge_history {
+    value_t e[3], h[3], older_e[3], older_h[3];
+  };
+  // Half steps are evaluated from the original cell coordinate. Rounding a
+  // neighboring center/stagger instead changes the metric in single precision.
+  struct radial_samples {
+    value_t center, stagger, center_lo, center_hi, stagger_lo, stagger_hi;
+  };
+  struct polar_samples {
+    value_t sin_center, cos_center, sin_stagger, cos_stagger;
+  };
+
+ private:
   bool m_subcycle = false;
   int m_ratio = 2, m_split = 0;
   int m_phase = 0, m_coarse_history = 0;
   int m_aux_begin = 0;
-  struct edge_history {
-    value_t e[3], h[3], older_e[3], older_h[3];
-  };
   buffer<edge_history> m_edge_history;
   int m_aux_end = std::numeric_limits<int>::max();
 
@@ -109,14 +123,6 @@ class field_solver_mod<Conf, ExecPolicy, coord_policy_gr_ks_sph>
   // Auxiliary fields E and H
   // std::unique_ptr<vector_field<Conf>> m_auxE, m_auxH;
   nonown_ptr<vector_field<Conf>> m_auxE, m_auxH;
-  // Half steps are evaluated from the original cell coordinate. Rounding a
-  // neighboring center/stagger instead changes the metric in single precision.
-  struct radial_samples {
-    value_t center, stagger, center_lo, center_hi, stagger_lo, stagger_hi;
-  };
-  struct polar_samples {
-    value_t sin_center, cos_center, sin_stagger, cos_stagger;
-  };
   buffer<radial_samples> m_radius;
   buffer<polar_samples> m_polar;
 };

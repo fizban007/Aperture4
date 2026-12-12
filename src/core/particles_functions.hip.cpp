@@ -130,6 +130,17 @@ ptc_resize_tmp_arrays(particles_base<BufferType>& data) {
   }
 }
 
+// Gathers src[indices[i]] into tmp. A named functor rather than a lambda, because
+// nvcc does not allow an extended __device__ lambda inside the generic lambda
+// that ptc_rearrange_arrays passes to for_each_double_with_name.
+template <typename T>
+struct gather_by_index_t {
+  size_t num;
+  __device__ void operator()(const size_t* indices, T src, T tmp) const {
+    for (auto i : grid_stride_range(size_t(0), num)) tmp[i] = src[indices[i]];
+  }
+};
+
 template <typename BufferType>
 void
 ptc_rearrange_arrays(exec_tags::device, particles_base<BufferType>& data,
@@ -142,9 +153,8 @@ ptc_rearrange_arrays(exec_tags::device, particles_base<BufferType>& data,
         if (std::strcmp(name, skip.c_str()) == 0) return;
 
         auto tmp_ptr = reinterpret_cast<x_type>(data.tmp_data().dev_ptr());
-        kernel_launch([num] __device__(const size_t* indices, x_type src, x_type tmp) {
-          for (auto i : grid_stride_range(size_t(0), num)) tmp[i] = src[indices[i]];
-        }, data.index().dev_ptr(), x + offset, tmp_ptr);
+        kernel_launch(gather_by_index_t<x_type>{num}, data.index().dev_ptr(),
+                      x + offset, tmp_ptr);
         GpuSafeCall(gpuMemcpyAsync(x + offset, tmp_ptr, num * sizeof(*x),
                                    gpuMemcpyDeviceToDevice, 0));
       });

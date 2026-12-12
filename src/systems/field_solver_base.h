@@ -24,6 +24,7 @@
 // #include "systems/helpers/pml_data.hpp"
 #include "systems/grid.h"
 #include "utils/nonown_ptr.hpp"
+#include <functional>
 #include <memory>
 
 namespace Aperture {
@@ -50,6 +51,12 @@ class field_solver_base : public system_t {
   virtual void compute_flux();
   virtual void compute_EB_sqr();
 
+  // Optional field boundary condition applied to the solver's intermediate (E, B) inside multi-pass
+  // updates (iterate_predictor), so a surface BC holds at every pass, not only after the step.
+  // Empty by default (no effect); set by a problem's main.cpp. 2026-10-13, wiki debugging/surface-twist-sink.
+  using inner_bc_t = std::function<void(vector_field<Conf>&, vector_field<Conf>&, double)>;
+  void set_inner_bc(inner_bc_t f) { m_inner_bc = std::move(f); }
+
  protected:
   const grid_t<Conf>& m_grid;
 
@@ -66,6 +73,7 @@ class field_solver_base : public system_t {
   bool m_update_b = true;
   bool m_compute_divs = true;
   bool m_compute_energies = true;
+  inner_bc_t m_inner_bc;
 };
 
 }  // namespace Aperture

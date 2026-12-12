@@ -349,9 +349,10 @@ class coord_policy_gr_ks_sph {
 
   // Only 3D has a half-cell absorbing polar buffer. In 2D, move_ptc
   // reflects trajectories at the true poles before current deposition.
-  template <typename ExecPolicy, typename PtcType, int Dim = Conf::dim,
-            std::enable_if_t<Dim == 3, int> = 0>
-  void clear_excluded_ptc(ExecPolicy, PtcType &ptc) const {
+  // SFINAE on the return type, not a defaulted template parameter: nvcc cannot
+  // resolve the device lambda's auto parameters in the latter ('__T0').
+  template <typename ExecPolicy, typename PtcType, int Dim = Conf::dim>
+  std::enable_if_t<Dim == 3> clear_excluded_ptc(ExecPolicy, PtcType &ptc) const {
     value_t th_lo = m_theta_min + 0.5f * m_grid.delta[1];
     value_t th_hi = m_theta_max - 0.5f * m_grid.delta[1];
     auto num = ptc.number();
